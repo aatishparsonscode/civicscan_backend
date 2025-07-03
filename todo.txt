@@ -1,0 +1,11 @@
+Create visualization of all cracks and potholes
+
+do infrenece on videos and get metadata along w images
+
+get roughness data
+
+get locations for each relevant timestamp
+
+plot on map (visualization)
+
+add list view

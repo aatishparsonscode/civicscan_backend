@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
@@ -98,6 +99,21 @@ class TrackMergeMetrics:
     iou_value: float
     score: float
     translation: Tuple[float, float]
+
+
+@dataclass
+class BridgeVisualizationStep:
+    frame: int
+    predicted_polygon: List[Tuple[float, float]]
+    actual_polygon: Optional[List[Tuple[float, float]]] = None
+    note: str = ""
+
+
+@dataclass
+class FrameKeypointData:
+    keypoints: List[cv2.KeyPoint]
+    descriptors: Optional[np.ndarray]
+    frame_shape: Tuple[int, int]
 
 
 # --- Frame-level detection ------------------------------------------------
@@ -310,12 +326,17 @@ def assign_keypoints_to_polygons(
             dist = cv2.pointPolygonTest(pts, (float(x), float(y)), True)
             if dist >= 0:
                 inside.append(int(kp_idx))
-            elif fallback_margin > 0 and dist >= -fallback_margin:
+            elif fallback_margin > 0 and dist >= -fallback_margin * 0.5:
                 near.append(int(kp_idx))
+        combined: List[int] = []
         if inside:
-            assignments[poly_idx] = inside
-        elif near:
-            assignments[poly_idx] = near
+            combined.extend(inside)
+        if near:
+            for idx in near:
+                if idx not in combined:
+                    combined.append(int(idx))
+        if combined:
+            assignments[poly_idx] = combined
         else:
             assignments[poly_idx] = []
     return assignments
@@ -948,6 +969,8 @@ def merge_split_tracks(
     tracks: Dict[int, CrackTrack],
     frame_shape: Tuple[int, int],
     matcher: cv2.FlannBasedMatcher,
+    frame_keypoints: Dict[int, FrameKeypointData],
+    run_dir: Path,
 ) -> Dict[int, int]:
     """Merge tracks that likely describe the same crack across frame gaps.
 
@@ -984,6 +1007,7 @@ def merge_split_tracks(
             )
 
             best_candidate: Optional[Tuple[int, TrackMergeMetrics]] = None
+            best_bridge_spans: Optional[List[CrackTrackSpan]] = None
 
             for target_id in sorted_ids:
                 if target_id == source_id or target_id not in tracks:
@@ -999,8 +1023,28 @@ def merge_split_tracks(
                 if metrics is None:
                     continue
 
+                bridge_spans, vis_steps, failure_reason = _generate_bridge_spans(
+                    source_track,
+                    target_track,
+                    frame_keypoints,
+                    matcher,
+                )
+
+                _render_bridge_visuals(
+                    run_dir,
+                    source_id,
+                    target_id,
+                    vis_steps,
+                    bridge_spans is not None,
+                    failure_reason,
+                )
+
+                if bridge_spans is None:
+                    continue
+
                 if best_candidate is None or metrics.score > best_candidate[1].score:
                     best_candidate = (target_id, metrics)
+                    best_bridge_spans = bridge_spans
 
             if best_candidate is None:
                 logger.debug("No merge candidate selected for track %s", source_id)
@@ -1011,13 +1055,14 @@ def merge_split_tracks(
                 continue
 
             target_track = tracks[target_id]
-            bridge_spans = _generate_bridge_spans(
-                source_track,
-                target_track,
-                metrics,
-                frame_shape,
-            )
-            for span in bridge_spans:
+            if best_bridge_spans is None:
+                logger.debug(
+                    "Bridge forecast unavailable for tracks %s and %s",
+                    source_id,
+                    target_id,
+                )
+                continue
+            for span in best_bridge_spans:
                 source_track.add_span(span)
                 logger.debug(
                     "Bridge span inserted for track %s at frame %s",
@@ -1050,69 +1095,335 @@ def merge_split_tracks(
 def _generate_bridge_spans(
     source_track: CrackTrack,
     target_track: CrackTrack,
-    metrics: TrackMergeMetrics,
-    frame_shape: Tuple[int, int],
-) -> List[CrackTrackSpan]:
+    frame_keypoints: Dict[int, FrameKeypointData],
+    matcher: cv2.FlannBasedMatcher,
+) -> Tuple[Optional[List[CrackTrackSpan]], List[BridgeVisualizationStep], Optional[str]]:
     last_span = source_track.last_span()
     first_span = target_track.spans[0] if target_track.spans else None
     if last_span is None or first_span is None:
-        return []
-    gap_frames = first_span.frame - last_span.frame - 1
+        return [], [], None
+
+    start_frame = last_span.frame
+    end_frame = first_span.frame
+    gap_frames = end_frame - start_frame - 1
     if gap_frames <= 0:
-        return []
+        step = BridgeVisualizationStep(
+            frame=end_frame,
+            predicted_polygon=[(float(x), float(y)) for x, y in first_span.polygon],
+            actual_polygon=[(float(x), float(y)) for x, y in first_span.polygon],
+            note="adjacent",
+        )
+        return [], [step], None
 
-    dx_total, dy_total = metrics.translation
-    step_dx = float(dx_total) / float(gap_frames + 1)
-    step_dy = float(dy_total) / float(gap_frames + 1)
-
+    total_steps = gap_frames + 1
     start_conf = float(last_span.confidence)
     end_conf = float(first_span.confidence)
-    conf_step = (end_conf - start_conf) / float(gap_frames + 1)
+    conf_step = (end_conf - start_conf) / float(total_steps)
 
+    current_polygon = [(float(x), float(y)) for x, y in last_span.polygon]
+    prev_indices = list(last_span.keypoint_indices)
+    current_confidence = start_conf
     bridge_spans: List[CrackTrackSpan] = []
-    for idx in range(1, gap_frames + 1):
-        offset_x = step_dx * idx
-        offset_y = step_dy * idx
-        polygon = [
-            (float(x + offset_x), float(y + offset_y))
-            for x, y in last_span.polygon
-        ]
-        frame_index = last_span.frame + idx
-        confidence = start_conf + conf_step * idx
-        detection = build_crack_detection(
-            frame_index,
-            polygon,
-            confidence,
-            [],
-            [],
-        )
-        score, conf_val, size_val, edge_val, shape_val = compute_detection_score(
-            detection,
-            frame_shape,
-        )
-        span = CrackTrackSpan(
-            frame=frame_index,
-            polygon=detection.polygon,
-            confidence=detection.confidence,
-            area=detection.area,
-            bbox=detection.bbox,
-            keypoint_indices=[],
-            keypoint_count=0,
-            keypoint_points=[],
-            keypoint_descriptors=None,
-            score=score,
-            confidence_value=conf_val,
-            size_value=size_val,
-            edge_value=edge_val,
-            shape_value=shape_val,
-            inferred=True,
-        )
-        bridge_spans.append(span)
+    vis_steps: List[BridgeVisualizationStep] = []
 
-    return bridge_spans
+    for step in range(1, total_steps + 1):
+        frame_curr = start_frame + step - 1
+        frame_next = start_frame + step
+
+        data_curr = frame_keypoints.get(frame_curr)
+        data_next = frame_keypoints.get(frame_next)
+        if data_curr is None or data_next is None:
+            reason = f"missing keypoint data for frame {frame_curr}->{frame_next}"
+            return None, vis_steps, reason
+
+        keypoints_curr = data_curr.keypoints
+        descriptors_curr = data_curr.descriptors
+        keypoints_next = data_next.keypoints
+        descriptors_next = data_next.descriptors
+        if (
+            descriptors_curr is None
+            or descriptors_next is None
+            or len(keypoints_curr) == 0
+            or len(keypoints_next) == 0
+        ):
+            reason = f"missing descriptors for frame {frame_curr}->{frame_next}"
+            return None, vis_steps, reason
+
+        if prev_indices:
+            indices_curr = [idx for idx in prev_indices if idx < len(keypoints_curr)]
+        else:
+            indices_curr = assign_keypoints_to_polygons(
+                keypoints_curr,
+                [current_polygon],
+                data_curr.frame_shape,
+            )[0]
+
+        if not indices_curr:
+            reason = f"no supporting keypoints in frame {frame_curr}"
+            return None, vis_steps, reason
+
+        descriptors_subset = descriptors_curr[indices_curr]
+        if descriptors_subset.size == 0:
+            reason = f"empty descriptor subset for frame {frame_curr}"
+            return None, vis_steps, reason
+
+        raw_matches = matcher.knnMatch(descriptors_subset, descriptors_next, k=2)
+        good_matches: List[cv2.DMatch] = []
+        for pair in raw_matches:
+            if len(pair) < 2:
+                continue
+            m, n = pair
+            if m.distance < 0.75 * n.distance:
+                good_matches.append(m)
+
+        if len(good_matches) < KP_MATCH_MIN:
+            reason = (
+                f"matches < {KP_MATCH_MIN} between frames {frame_curr}->{frame_next}"
+            )
+            return None, vis_steps, reason
+
+        prev_points: List[Tuple[float, float]] = []
+        next_points: List[Tuple[float, float]] = []
+        match_pairs: List[Tuple[int, int]] = []
+        next_indices_candidates: List[int] = []
+        for idx, match in enumerate(good_matches):
+            query_idx = indices_curr[match.queryIdx]
+            train_idx = match.trainIdx
+            if query_idx >= len(keypoints_curr) or train_idx >= len(keypoints_next):
+                continue
+            prev_points.append(tuple(float(v) for v in keypoints_curr[query_idx].pt))
+            next_points.append(tuple(float(v) for v in keypoints_next[train_idx].pt))
+            match_pairs.append((idx, idx))
+            next_indices_candidates.append(train_idx)
+
+        if len(prev_points) < KP_MATCH_MIN:
+            reason = (
+                f"insufficient point pairs after pruning frames {frame_curr}->{frame_next}"
+            )
+            return None, vis_steps, reason
+
+        tolerance = _translation_tolerance(data_curr.frame_shape)
+        filtered_matches = _filter_consistent_matches(
+            prev_points,
+            next_points,
+            match_pairs,
+            tolerance,
+        )
+        if len(filtered_matches) < KP_MATCH_MIN:
+            reason = (
+                f"matches inconsistent after filtering frames {frame_curr}->{frame_next}"
+            )
+            return None, vis_steps, reason
+
+        keep_indices = [pair[0] for pair in filtered_matches]
+        prev_filtered = [prev_points[i] for i in keep_indices]
+        next_filtered = [next_points[i] for i in keep_indices]
+        next_indices_filtered = [next_indices_candidates[i] for i in keep_indices]
+
+        translation_matches = [(i, i) for i in range(len(prev_filtered))]
+        dx, dy = _estimate_translation(prev_filtered, next_filtered, translation_matches)
+
+        current_polygon = [
+            (float(x + dx), float(y + dy)) for x, y in current_polygon
+        ]
+        current_confidence = start_conf + conf_step * step
+
+        if frame_next < end_frame:
+            if next_indices_filtered:
+                descriptor_rows = (
+                    descriptors_next[next_indices_filtered].copy()
+                    if descriptors_next is not None
+                    else None
+                )
+            else:
+                descriptor_rows = None
+
+            detection = build_crack_detection(
+                frame_next,
+                current_polygon,
+                current_confidence,
+                next_indices_filtered,
+                next_filtered,
+                keypoint_descriptors=descriptor_rows,
+            )
+            score, conf_val, size_val, edge_val, shape_val = compute_detection_score(
+                detection,
+                data_next.frame_shape,
+            )
+            span = CrackTrackSpan(
+                frame=frame_next,
+                polygon=detection.polygon,
+                confidence=detection.confidence,
+                area=detection.area,
+                bbox=detection.bbox,
+                keypoint_indices=detection.keypoint_indices,
+                keypoint_count=len(detection.keypoint_indices),
+                keypoint_points=detection.keypoint_points,
+                keypoint_descriptors=detection.keypoint_descriptors,
+                score=score,
+                confidence_value=conf_val,
+                size_value=size_val,
+                edge_value=edge_val,
+                shape_value=shape_val,
+                inferred=True,
+            )
+            bridge_spans.append(span)
+            prev_indices = next_indices_filtered
+            vis_steps.append(
+                BridgeVisualizationStep(
+                    frame=frame_next,
+                    predicted_polygon=[(float(x), float(y)) for x, y in detection.polygon],
+                    note="forecast",
+                )
+            )
+        else:
+            predicted_iou = _polygon_iou(current_polygon, first_span.polygon)
+            vis_steps.append(
+                BridgeVisualizationStep(
+                    frame=frame_next,
+                    predicted_polygon=[(float(x), float(y)) for x, y in current_polygon],
+                    actual_polygon=[(float(x), float(y)) for x, y in first_span.polygon],
+                    note="final_match" if predicted_iou >= PREDICT_IOU_THRESH else "final_mismatch",
+                )
+            )
+            if predicted_iou < PREDICT_IOU_THRESH:
+                reason = (
+                    f"predicted IoU {predicted_iou:.3f} below threshold {PREDICT_IOU_THRESH:.3f}"
+                )
+                return None, vis_steps, reason
+
+    return bridge_spans, vis_steps, None
+
+
+def _render_bridge_visuals(
+    run_dir: Path,
+    source_id: int,
+    target_id: int,
+    steps: Sequence[BridgeVisualizationStep],
+    success: bool,
+    reason: Optional[str],
+) -> None:
+    if not steps:
+        return
+
+    bridges_root = run_dir / "bridge_visuals"
+    bridges_root.mkdir(parents=True, exist_ok=True)
+    attempt_dir = bridges_root / f"{source_id:04d}_to_{target_id:04d}"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+
+    summary_text = "SUCCESS" if success else "FAILED"
+    if reason:
+        summary_text = f"{summary_text}: {reason}"
+
+    for idx, step in enumerate(steps):
+        frame_path = run_dir / f"frame_{step.frame:04d}.png"
+        if not frame_path.exists():
+            continue
+        image = cv2.imread(str(frame_path))
+        if image is None:
+            continue
+
+        if step.predicted_polygon:
+            pts_pred = np.array(
+                [[int(round(x)), int(round(y))] for x, y in step.predicted_polygon],
+                dtype=np.int32,
+            )
+            cv2.polylines(image, [pts_pred], True, (0, 255, 255), 2, cv2.LINE_AA)
+
+        if step.actual_polygon:
+            pts_actual = np.array(
+                [[int(round(x)), int(round(y))] for x, y in step.actual_polygon],
+                dtype=np.int32,
+            )
+            cv2.polylines(image, [pts_actual], True, (0, 255, 0), 2, cv2.LINE_AA)
+
+        header = f"{source_id}->{target_id} frame {step.frame}"
+        note_text = step.note or ""
+        cv2.putText(
+            image,
+            header,
+            (20, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 0),
+            3,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            image,
+            header,
+            (20, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+        if note_text:
+            cv2.putText(
+                image,
+                note_text,
+                (20, 65),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 0, 0),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                image,
+                note_text,
+                (20, 65),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        cv2.putText(
+            image,
+            summary_text,
+            (20, image.shape[0] - 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            image,
+            summary_text,
+            (20, image.shape[0] - 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+        out_path = attempt_dir / f"step_{idx:02d}_frame_{step.frame:04d}.png"
+        cv2.imwrite(str(out_path), image)
 
 
 # --- Scoring --------------------------------------------------------------
+
+
+def _polygon_iou(
+    polygon_a: Sequence[Tuple[float, float]],
+    polygon_b: Sequence[Tuple[float, float]],
+) -> float:
+    shape_a = Polygon(polygon_a)
+    shape_b = Polygon(polygon_b)
+    if shape_a.is_empty or shape_b.is_empty:
+        return 0.0
+    intersection = shape_a.intersection(shape_b).area
+    if intersection <= 0:
+        return 0.0
+    union = shape_a.area + shape_b.area - intersection
+    return float(intersection / union) if union > 0 else 0.0
+
 
 EDGE_MARGIN_W = 0.2
 SHAPE_WEIGHT = 0.05

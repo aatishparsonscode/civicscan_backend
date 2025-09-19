@@ -21,6 +21,7 @@ try:  # pragma: no cover - allow running as module or script
         CrackDetection,
         CrackTrack,
         CrackTrackSpan,
+        FrameKeypointData,
         assign_keypoints_to_polygons,
         associate_detections,
         build_crack_detection,
@@ -35,6 +36,7 @@ except ImportError:  # pragma: no cover
         CrackDetection,
         CrackTrack,
         CrackTrackSpan,
+        FrameKeypointData,
         assign_keypoints_to_polygons,
         associate_detections,
         build_crack_detection,
@@ -55,7 +57,6 @@ YOLO_OVERLAP = 0.5
 YOLO_CONFIDENCE = 0.5
 KEYPOINT_LIMIT_RATIO_BASE = 4.5
 KEYPOINT_LIMIT_RATIO_MAX = 8.0
-TEXTURE_EDGE_RATIO_THRESHOLD = 0.05
 KEYPOINT_LIMIT_RATIO_EDGE_BOOST = 2.0
 KEYPOINT_LIMIT_RATIO_LOW_BOOST = 1.5
 MIN_KEYPOINTS_PER_BUCKET = 3
@@ -162,12 +163,12 @@ def _estimate_texture_level(image: np.ndarray) -> float:
     return float(np.mean(magnitude))
 
 
-def _keypoint_limit(frame_shape: Tuple[int, int], image: np.ndarray) -> Tuple[int, int]:
+def _keypoint_limit(frame_shape: Tuple[int, int], image: np.ndarray) -> Tuple[int, int, float]:
     if not frame_shape:
-        return 0, MIN_KEYPOINTS_PER_BUCKET
+        return 0, MIN_KEYPOINTS_PER_BUCKET, 0.0
     max_dim = max(frame_shape)
     if max_dim <= 0:
-        return 0, MIN_KEYPOINTS_PER_BUCKET
+        return 0, MIN_KEYPOINTS_PER_BUCKET, 0.0
 
     base_ratio = KEYPOINT_LIMIT_RATIO_BASE
     texture_level = _estimate_texture_level(image)
@@ -181,7 +182,7 @@ def _keypoint_limit(frame_shape: Tuple[int, int], image: np.ndarray) -> Tuple[in
 
     base_ratio = min(base_ratio, KEYPOINT_LIMIT_RATIO_MAX)
     limit = int(math.ceil(base_ratio * float(max_dim)))
-    return limit, bucket_min
+    return limit, bucket_min, texture_level
 
 
 def _detect_keypoints(
@@ -193,7 +194,7 @@ def _detect_keypoints(
     keypoints, descriptors = sift.detectAndCompute(image, mask)
     if not keypoints:
         return [], descriptors
-    limit, dynamic_min_per_bucket = _keypoint_limit(image.shape[:2], image)
+    limit, dynamic_min_per_bucket, texture_level = _keypoint_limit(image.shape[:2], image)
     min_per_bucket = max(min_per_bucket, dynamic_min_per_bucket)
     logger.debug(
         "Keypoint target for frame %sx%s set to %s (min bucket %s, texture %.2f)",
@@ -201,7 +202,7 @@ def _detect_keypoints(
         image.shape[0],
         limit,
         min_per_bucket,
-        _estimate_texture_level(image),
+        texture_level,
     )
     indices = _select_balanced_indices(keypoints, limit, min_per_bucket, image.shape[:2])
     keypoints = [keypoints[int(i)] for i in indices]
@@ -486,6 +487,7 @@ def _process_video(
     best_paths: Dict[int, Tuple[float, Path]] = {}
     track_dirs: Dict[int, Path] = {}
     tracks_root = run_dir / "tracks"
+    frame_keypoint_data: Dict[int, FrameKeypointData] = {}
 
     frame_shape_last: Optional[Tuple[int, int]] = None
     base_fps = cap.get(cv2.CAP_PROP_FPS)
@@ -521,6 +523,12 @@ def _process_video(
         )
         polygons = [poly for poly, _ in detections_raw]
         kp_assignments = assign_keypoints_to_polygons(keypoints, polygons, frame.shape[:2])
+
+        frame_keypoint_data[frame_index] = FrameKeypointData(
+            keypoints=keypoints.copy(),
+            descriptors=descriptors.copy() if descriptors is not None else None,
+            frame_shape=frame.shape[:2],
+        )
 
         detections: List[CrackDetection] = []
         for (polygon, conf), kp_indices in zip(detections_raw, kp_assignments):
@@ -802,7 +810,13 @@ def _process_video(
     if frames_processed == 0:
         raise HTTPException(status_code=400, detail="Uploaded video contained no readable frames")
 
-    merge_map = merge_split_tracks(tracks, frame_shape_last or (0, 0), matcher)
+    merge_map = merge_split_tracks(
+        tracks,
+        frame_shape_last or (0, 0),
+        matcher,
+        frame_keypoint_data,
+        run_dir,
+    )
     if merge_map:
         def _resolve_target(track_id: int) -> int:
             seen: set[int] = set()

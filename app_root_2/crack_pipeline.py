@@ -2652,7 +2652,7 @@ def merge_split_tracks(
                     )
                     continue
 
-                bridge_spans, vis_steps, failure_reason = _generate_bridge_spans(
+                bridge_spans, vis_steps, failure_reason, bridge_quality_metrics = _generate_bridge_spans(
                     source_track,
                     target_track,
                     tracks,
@@ -2672,11 +2672,24 @@ def merge_split_tracks(
                         target_id,
                         gap_span,
                     )
+
+                    # Use actual bridge quality metrics instead of hardcoded zeros
+                    if bridge_quality_metrics:
+                        bridge_quality = bridge_quality_metrics.get("bridge_quality", 0.0)
+                        geometric_consistency = bridge_quality_metrics.get("geometric_consistency", 0.0)
+                        confidence_consistency = bridge_quality_metrics.get("confidence_consistency", 0.0)
+                        span_count = bridge_quality_metrics.get("span_count", len(bridge_spans))
+                    else:
+                        bridge_quality = 0.0
+                        geometric_consistency = 0.0
+                        confidence_consistency = 0.0
+                        span_count = len(bridge_spans)
+
                     metrics = TrackMergeMetrics(
-                        match_count=len(bridge_spans),
-                        match_ratio=0.0,
-                        iou_value=0.0,
-                        score=0.0,
+                        match_count=span_count,
+                        match_ratio=geometric_consistency,  # Use geometric consistency as "match ratio"
+                        iou_value=confidence_consistency,   # Use confidence consistency as "overlap"
+                        score=bridge_quality,              # Use bridge quality as overall score
                         translation=(translation_dx, translation_dy),
                     )
 
@@ -2808,11 +2821,11 @@ def _generate_bridge_spans(
     all_tracks: Dict[int, CrackTrack],
     frame_keypoints: Dict[int, FrameKeypointData],
     matcher: cv2.FlannBasedMatcher,
-) -> Tuple[Optional[List[CrackTrackSpan]], List[BridgeVisualizationStep], Optional[str]]:
+) -> Tuple[Optional[List[CrackTrackSpan]], List[BridgeVisualizationStep], Optional[str], Optional[Dict[str, float]]]:
     last_span = source_track.last_span()
     first_span = target_track.spans[0] if target_track.spans else None
     if last_span is None or first_span is None:
-        return [], [], None
+        return [], [], None, None
 
     start_frame = last_span.frame
     end_frame = first_span.frame
@@ -2831,7 +2844,7 @@ def _generate_bridge_spans(
             actual_polygon=[(float(x), float(y)) for x, y in first_span.polygon],
             note="adjacent",
         )
-        return [], [step], None
+        return [], [step], None, None
 
     total_steps = gap_frames + 1
     start_conf = float(last_span.confidence)
@@ -3001,7 +3014,7 @@ def _generate_bridge_spans(
                 reason,
             )
             _append_failure_step(frame_curr, current_polygon, reason, fail_prev, fail_next, bad_proj=fail_proj)
-            return None, vis_steps, reason
+            return None, vis_steps, reason, None
 
         step_size, step_result = selected
         dx = step_result.dx
@@ -3202,7 +3215,7 @@ def _generate_bridge_spans(
                         target_track.crack_id,
                         reason,
                     )
-                    return None, vis_steps, reason
+                    return None, vis_steps, reason, None
 
         current_polygon = [
             (float(x), float(y)) for x, y in polygons_generated[-1]
@@ -3210,13 +3223,48 @@ def _generate_bridge_spans(
         prev_indices = list(next_indices_filtered)
         frame_curr += step_size
 
+    # Calculate basic quality metrics for logging
+    if bridge_spans:
+        # Motion consistency: how consistent the motion vector is
+        start_pos = last_span.polygon[0] if last_span.polygon else (0, 0)
+        end_pos = first_span.polygon[0] if first_span.polygon else (0, 0)
+        expected_dx = (end_pos[0] - start_pos[0]) / (gap_frames + 1)
+        expected_dy = (end_pos[1] - start_pos[1]) / (gap_frames + 1)
+
+        # Calculate distance from source to target (geometric span)
+        total_distance = ((end_pos[0] - start_pos[0]) ** 2 + (end_pos[1] - start_pos[1]) ** 2) ** 0.5
+        geometric_consistency = min(1.0, 100.0 / max(1.0, total_distance))  # Closer tracks = higher score
+
+        # Confidence consistency (how much confidence changes)
+        conf_change = abs(end_conf - start_conf)
+        confidence_consistency = max(0.0, 1.0 - conf_change)
+
+        # Simple bridge quality score
+        bridge_quality = (geometric_consistency + confidence_consistency) / 2.0
+
+        quality_metrics = {
+            "geometric_consistency": float(geometric_consistency),
+            "confidence_consistency": float(confidence_consistency),
+            "bridge_quality": float(bridge_quality),
+            "span_count": len(bridge_spans),
+            "gap_frames": gap_frames
+        }
+    else:
+        quality_metrics = {
+            "geometric_consistency": 0.0,
+            "confidence_consistency": 0.0,
+            "bridge_quality": 0.0,
+            "span_count": 0,
+            "gap_frames": gap_frames
+        }
+
     logger.debug(
         "Bridge %s->%s completed successfully with %d inferred spans",
         source_track.crack_id,
         target_track.crack_id,
         len(bridge_spans),
     )
-    return bridge_spans, vis_steps, None
+    return bridge_spans, vis_steps, None, quality_metrics
 
 
 def _render_bridge_visuals(

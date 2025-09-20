@@ -79,6 +79,29 @@ class VideoRenderOptions:
     selected_ids: Set[int] = field(default_factory=set)
     mode: str = "selected"
 
+
+@dataclass
+class PersistentTrackData:
+    track_id: int
+    last_position: Tuple[float, float]
+    representative_descriptors: Optional[np.ndarray]
+    last_seen_frame: int
+    confidence_score: float
+    last_polygon: List[Tuple[float, float]]
+    motion_vector: Tuple[float, float] = (0.0, 0.0)
+
+
+@dataclass
+class WindowState:
+    persistent_tracks: Dict[int, PersistentTrackData] = field(default_factory=dict)
+    next_track_id: int = 0
+    global_frame_offset: int = 0
+    all_frame_summaries: List[Dict[str, object]] = field(default_factory=list)
+    all_crack_data: Dict[int, Dict[str, object]] = field(default_factory=dict)
+    global_best_paths: Dict[int, Tuple[float, Path]] = field(default_factory=dict)
+    global_track_dirs: Dict[int, Path] = field(default_factory=dict)
+    frame_span_map: Dict[int, List[Tuple[int, object]]] = field(default_factory=dict)
+
 app = FastAPI(title="Crack Tracking Service", version="2.0.0")
 
 logger = logging.getLogger("crack-tracker")
@@ -264,6 +287,32 @@ def _draw_keypoints(frame: np.ndarray, keypoints: List[cv2.KeyPoint]) -> None:
         cv2.circle(frame, (int(round(x)), int(round(y))), 2, CYAN, -1)
 
 
+def _draw_raw_detections(frame: np.ndarray, detections_raw: List[Tuple[List[Tuple[float, float]], float]]) -> None:
+    """Draw raw YOLO detections in a lighter color to show what was detected before tracking."""
+    for polygon, confidence in detections_raw:
+        if len(polygon) < 3:
+            continue
+        pts = np.array(polygon, dtype=np.int32)
+        # Use a light gray/purple color for raw detections
+        raw_color = (180, 180, 180)  # Light gray
+        cv2.polylines(frame, [pts], isClosed=True, color=raw_color, thickness=1)
+
+        # Add a small confidence label
+        if polygon:
+            cx = int(sum(p[0] for p in polygon) / len(polygon))
+            cy = int(sum(p[1] for p in polygon) / len(polygon))
+            cv2.putText(
+                frame,
+                f"{confidence:.2f}",
+                (cx - 15, cy),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.4,
+                raw_color,
+                1,
+                cv2.LINE_AA,
+            )
+
+
 def _draw_polygon(
     frame: np.ndarray,
     polygon: List[Tuple[float, float]],
@@ -385,7 +434,11 @@ def _export_track_video(
     frame_shape: Optional[Tuple[int, int]],
     frames_processed: int,
 ) -> Optional[Path]:
+    logger.debug("Video export called: %d spans, shape=%s, frames=%d",
+                len(frame_span_map), frame_shape, frames_processed)
     if not frame_span_map or frame_shape is None or frames_processed <= 0:
+        logger.warning("Video export failed: spans=%d, shape=%s, frames=%d",
+                      len(frame_span_map) if frame_span_map else 0, frame_shape, frames_processed)
         return None
 
     cap = cv2.VideoCapture(str(source_video))
@@ -496,45 +549,119 @@ def _save_track_frame(
     cv2.imwrite(str(output_path), vis)
 
 
-def _process_video(
-    video_path: Path,
-    frame_limit: Optional[int],
+def _extract_window_frames(cap: cv2.VideoCapture, window_size: int, frame_limit: Optional[int] = None) -> List[np.ndarray]:
+    """Extract a window of frames from video capture."""
+    frames = []
+    for _ in range(window_size):
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frames.append(frame)
+    return frames
+
+
+def _associate_with_persistent_tracks(
+    detections: List[CrackDetection],
+    persistent_tracks: Dict[int, PersistentTrackData],
+    keypoints: List[cv2.KeyPoint],
+    matcher: cv2.FlannBasedMatcher,
+    frame_shape: Tuple[int, int],
+    current_global_frame: int,
+) -> Tuple[Dict[int, int], List[int]]:
+    """Associate detections with persistent tracks from previous windows."""
+    associations: Dict[int, int] = {}
+    unassigned_detections = list(range(len(detections)))
+
+    for det_idx, detection in enumerate(detections):
+        det_center = detection.centroid()
+        best_track_id = None
+        best_score = 0.0
+
+        for track_id, persistent_track in persistent_tracks.items():
+            # Check if track is too old (conservative 15-frame threshold)
+            if current_global_frame - persistent_track.last_seen_frame > 15:
+                continue
+
+            # Spatial proximity check
+            dist = math.sqrt(
+                (det_center[0] - persistent_track.last_position[0]) ** 2 +
+                (det_center[1] - persistent_track.last_position[1]) ** 2
+            )
+            max_dist = min(frame_shape) * 0.1  # 10% of smaller dimension
+
+            if dist > max_dist:
+                continue
+
+            # Descriptor matching if available
+            score = 0.5  # Base score for spatial proximity
+            if (persistent_track.representative_descriptors is not None and
+                detection.keypoint_descriptors is not None and
+                len(detection.keypoint_descriptors) > 0):
+                try:
+                    matches = matcher.knnMatch(
+                        persistent_track.representative_descriptors,
+                        detection.keypoint_descriptors,
+                        k=2
+                    )
+                    good_matches = 0
+                    total_matches = 0
+                    for match_pair in matches:
+                        if len(match_pair) >= 2:
+                            m, n = match_pair
+                            total_matches += 1
+                            if m.distance < 0.75 * n.distance:
+                                good_matches += 1
+
+                    if total_matches > 0:
+                        descriptor_score = good_matches / total_matches
+                        score = 0.3 * score + 0.7 * descriptor_score
+                except:
+                    pass  # Fall back to spatial matching only
+
+            if score > best_score and score > 0.3:  # Minimum threshold
+                best_score = score
+                best_track_id = track_id
+
+        if best_track_id is not None:
+            associations[det_idx] = best_track_id
+            if det_idx in unassigned_detections:
+                unassigned_detections.remove(det_idx)
+
+    return associations, unassigned_detections
+
+
+def _process_window(
+    frames: List[np.ndarray],
+    window_state: WindowState,
+    run_dir: Path,
     min_per_bucket: int,
     video_options: Optional[VideoRenderOptions] = None,
-) -> Dict[str, object]:
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise HTTPException(status_code=400, detail="Unable to open uploaded video")
+) -> Tuple[List[Dict[str, object]], Dict[int, CrackTrack], Dict[int, Tuple[float, Path]], Dict[int, Path], Dict[int, List[Tuple[int, object]]], Dict[int, int]]:
+    """Process a window of frames through the complete pipeline."""
+    if not frames:
+        return [], {}, {}, {}, {}, {}
 
-    run_dir = _ensure_output_dir()
     sift = _create_sift()
     matcher = _create_matcher()
     yolo = _get_yolo()
 
-    prev_keypoints: List[cv2.KeyPoint] = []
-    prev_descriptors: Optional[np.ndarray] = None
-    frame_index = 0
     tracks: Dict[int, CrackTrack] = {}
-    next_track_id = 0
+    next_track_id = window_state.next_track_id
     frame_summaries: List[Dict[str, object]] = []
     best_paths: Dict[int, Tuple[float, Path]] = {}
     track_dirs: Dict[int, Path] = {}
     tracks_root = run_dir / "tracks"
     frame_keypoint_data: Dict[int, FrameKeypointData] = {}
-
-    frame_shape_last: Optional[Tuple[int, int]] = None
-    base_fps = cap.get(cv2.CAP_PROP_FPS)
-    if not base_fps or base_fps <= 0:
-        base_fps = 30.0
     frame_span_map: Dict[int, List[Tuple[int, CrackTrackSpan]]] = defaultdict(list)
     collect_spans = video_options is not None
 
-    while True:
-        if frame_limit is not None and frame_index >= frame_limit:
-            break
-        ok, frame = cap.read()
-        if not ok:
-            break
+    prev_keypoints: List[cv2.KeyPoint] = []
+    prev_descriptors: Optional[np.ndarray] = None
+    frame_shape_last: Optional[Tuple[int, int]] = None
+
+    # Process each frame in the window
+    for local_frame_idx, frame in enumerate(frames):
+        global_frame_idx = window_state.global_frame_offset + local_frame_idx
 
         processed, mask = _preprocess_frame(frame)
         keypoints, descriptors = _detect_keypoints(sift, processed, mask, min_per_bucket)
@@ -557,7 +684,7 @@ def _process_video(
         polygons = [poly for poly, _ in detections_raw]
         kp_assignments = assign_keypoints_to_polygons(keypoints, polygons, frame.shape[:2])
 
-        frame_keypoint_data[frame_index] = FrameKeypointData(
+        frame_keypoint_data[global_frame_idx] = FrameKeypointData(
             keypoints=keypoints.copy(),
             descriptors=descriptors.copy() if descriptors is not None else None,
             frame_shape=frame.shape[:2],
@@ -570,7 +697,7 @@ def _process_video(
                 descriptors[kp_indices].copy() if descriptors is not None and kp_indices else None
             )
             det = build_crack_detection(
-                frame_index,
+                global_frame_idx,
                 polygon,
                 conf,
                 kp_indices,
@@ -579,30 +706,60 @@ def _process_video(
             )
             detections.append(det)
 
-        active_tracks = {tid: track for tid, track in tracks.items() if track.active or track.missed_frames == 1}
+        # First, try to associate with persistent tracks from previous windows
+        persistent_associations, unassigned_from_persistent = _associate_with_persistent_tracks(
+            detections,
+            window_state.persistent_tracks,
+            keypoints,
+            matcher,
+            frame.shape[:2],
+            global_frame_idx,
+        )
 
-        # Create debug directory for this frame's track association
+        # Convert persistent track associations to actual tracks
+        for det_idx, persistent_track_id in persistent_associations.items():
+            if persistent_track_id not in tracks:
+                # Create a new track with the persistent ID
+                tracks[persistent_track_id] = CrackTrack(crack_id=persistent_track_id)
+                # Remove from persistent tracks since it's now active
+                window_state.persistent_tracks.pop(persistent_track_id, None)
+
+        # Now run normal association on remaining detections with active tracks
+        active_tracks = {tid: track for tid, track in tracks.items() if track.active or track.missed_frames == 1}
+        remaining_detections = [detections[i] for i in unassigned_from_persistent]
+
         debug_dir = run_dir / "track_association_debug"
         debug_dir.mkdir(exist_ok=True)
 
         association, new_indices, unmatched_tracks = associate_detections(
             active_tracks,
-            detections,
+            remaining_detections,
             keypoint_pairs,
             frame.shape[:2],
             debug_dir,
         )
 
+        # Merge persistent associations with regular associations
+        final_association = persistent_associations.copy()
+        for det_idx, track_id in association.items():
+            original_det_idx = unassigned_from_persistent[det_idx]
+            final_association[original_det_idx] = track_id
+
+        # Adjust new_indices to refer to original detection indices
+        final_new_indices = [unassigned_from_persistent[i] for i in new_indices]
+
         annotated = frame.copy()
         _draw_keypoints(annotated, keypoints)
+        _draw_raw_detections(annotated, detections_raw)
         frame_track_entries: List[Dict[str, object]] = []
 
-        for det_idx, track_id in association.items():
+        # Process matched detections
+        for det_idx, track_id in final_association.items():
             detection = detections[det_idx]
             track = tracks[track_id]
             score, conf_val, size_val, edge_val, shape_val = compute_detection_score(detection, frame.shape[:2])
             span = CrackTrackSpan(
-                frame=frame_index,
+                frame=global_frame_idx,
                 polygon=detection.polygon,
                 confidence=detection.confidence,
                 area=detection.area,
@@ -618,13 +775,8 @@ def _process_video(
                 shape_value=shape_val,
             )
             track.add_span(span)
-            dx, dy = track.last_motion
-            forecast_polygon: Optional[List[Tuple[float, float]]] = None
-            if not math.isclose(dx, 0.0, abs_tol=1e-3) or not math.isclose(dy, 0.0, abs_tol=1e-3):
-                forecast_polygon = [
-                    (float(x + dx), float(y + dy))
-                    for x, y in detection.polygon
-                ]
+
+            # Update/create best frame
             if track_id not in best_paths or score > best_paths[track_id][0]:
                 best_paths[track_id] = (
                     score,
@@ -640,13 +792,18 @@ def _process_video(
                         shape_val,
                     ),
                 )
-            label = (
-                f"ID {track_id} | score {score:.2f} "
-                f"(conf {conf_val:.2f}, size {size_val:.2f}, edge {edge_val:.2f}, shape {shape_val:.2f})"
-            )
-            _draw_polygon(annotated, detection.polygon, GREEN, label=label)
+
+            # Save track frame
             track_dir = track_dirs.setdefault(track_id, tracks_root / f"crack_{track_id:04d}")
-            track_frame_path = track_dir / f"frame_{frame_index:04d}.png"
+            track_frame_path = track_dir / f"frame_{global_frame_idx:04d}.png"
+            dx, dy = track.last_motion
+            forecast_polygon: Optional[List[Tuple[float, float]]] = None
+            if not math.isclose(dx, 0.0, abs_tol=1e-3) or not math.isclose(dy, 0.0, abs_tol=1e-3):
+                forecast_polygon = [
+                    (float(x + dx), float(y + dy))
+                    for x, y in detection.polygon
+                ]
+
             _save_track_frame(
                 frame,
                 detection,
@@ -659,27 +816,28 @@ def _process_video(
                 track_frame_path,
                 forecast_polygon,
             )
-            if collect_spans:
-                frame_span_map[frame_index].append((track_id, span))
-            frame_track_entries.append(
-                {
-                    "crack_id": track_id,
-                    "score": score,
-                    "components": {
-                        "confidence": conf_val,
-                        "size": size_val,
-                        "edge": edge_val,
-                        "shape": shape_val,
-                    },
-                    "track_frame_image": str(track_frame_path.relative_to(APP_ROOT)),
-                }
-            )
 
+            if collect_spans:
+                frame_span_map[global_frame_idx].append((track_id, span))
+
+            frame_track_entries.append({
+                "crack_id": track_id,
+                "score": score,
+                "components": {
+                    "confidence": conf_val,
+                    "size": size_val,
+                    "edge": edge_val,
+                    "shape": shape_val,
+                },
+                "track_frame_image": str(track_frame_path.relative_to(APP_ROOT)),
+            })
+
+        # Handle unmatched tracks (gap filling)
         for track_id in unmatched_tracks:
             track = tracks[track_id]
             inferred = infer_missing_span(
                 track,
-                frame_index,
+                global_frame_idx,
                 frame.shape[:2],
                 keypoint_pairs,
                 keypoints,
@@ -687,8 +845,9 @@ def _process_video(
             )
             if inferred is not None:
                 track.add_span(inferred)
+                # Save inferred frame visualization
                 inferred_detection = build_crack_detection(
-                    frame_index,
+                    global_frame_idx,
                     inferred.polygon,
                     inferred.confidence,
                     inferred.keypoint_indices,
@@ -699,15 +858,8 @@ def _process_video(
                     inferred_detection,
                     frame.shape[:2],
                 )
-                dx, dy = track.last_motion
-                forecast_polygon = None
-                if not math.isclose(dx, 0.0, abs_tol=1e-3) or not math.isclose(dy, 0.0, abs_tol=1e-3):
-                    forecast_polygon = [
-                        (float(x + dx), float(y + dy))
-                        for x, y in inferred_detection.polygon
-                    ]
                 track_dir = track_dirs.setdefault(track_id, tracks_root / f"crack_{track_id:04d}")
-                track_frame_path = track_dir / f"frame_{frame_index:04d}.png"
+                track_frame_path = track_dir / f"frame_{global_frame_idx:04d}.png"
                 _save_track_frame(
                     frame,
                     inferred_detection,
@@ -718,43 +870,36 @@ def _process_video(
                     inf_edge,
                     inf_shape,
                     track_frame_path,
-                    forecast_polygon,
+                    None,
                     polygon_color=YELLOW,
                     label_prefix="[inferred] ",
                 )
-                logger.debug(
-                    "Track %d inferred span added at frame %d with %d keypoints",
-                    track_id,
-                    frame_index,
-                    inferred.keypoint_count,
-                )
                 if collect_spans:
-                    frame_span_map[frame_index].append((track_id, inferred))
-                frame_track_entries.append(
-                    {
-                        "crack_id": track_id,
-                        "score": inf_score,
-                        "components": {
-                            "confidence": inf_conf,
-                            "size": inf_size,
-                            "edge": inf_edge,
-                            "shape": inf_shape,
-                        },
-                        "track_frame_image": str(track_frame_path.relative_to(APP_ROOT)),
-                        "inferred": True,
-                    }
-                )
+                    frame_span_map[global_frame_idx].append((track_id, inferred))
+                frame_track_entries.append({
+                    "crack_id": track_id,
+                    "score": inf_score,
+                    "components": {
+                        "confidence": inf_conf,
+                        "size": inf_size,
+                        "edge": inf_edge,
+                        "shape": inf_shape,
+                    },
+                    "track_frame_image": str(track_frame_path.relative_to(APP_ROOT)),
+                    "inferred": True,
+                })
                 continue
             track.mark_missing()
 
-        for det_idx in new_indices:
+        # Create new tracks for unassigned detections
+        for det_idx in final_new_indices:
             detection = detections[det_idx]
             track_id = next_track_id
             next_track_id += 1
             track = CrackTrack(crack_id=track_id)
             score, conf_val, size_val, edge_val, shape_val = compute_detection_score(detection, frame.shape[:2])
             span = CrackTrackSpan(
-                frame=frame_index,
+                frame=global_frame_idx,
                 polygon=detection.polygon,
                 confidence=detection.confidence,
                 area=detection.area,
@@ -770,14 +915,8 @@ def _process_video(
                 shape_value=shape_val,
             )
             track.add_span(span)
-            dx, dy = track.last_motion
-            forecast_polygon: Optional[List[Tuple[float, float]]] = None
-            if not math.isclose(dx, 0.0, abs_tol=1e-3) or not math.isclose(dy, 0.0, abs_tol=1e-3):
-                forecast_polygon = [
-                    (float(x + dx), float(y + dy))
-                    for x, y in detection.polygon
-                ]
             tracks[track_id] = track
+
             best_paths[track_id] = (
                 score,
                 _save_best_frame(
@@ -792,13 +931,9 @@ def _process_video(
                     shape_val,
                 ),
             )
-            label = (
-                f"ID {track_id} | score {score:.2f} "
-                f"(conf {conf_val:.2f}, size {size_val:.2f}, edge {edge_val:.2f}, shape {shape_val:.2f})"
-            )
-            _draw_polygon(annotated, detection.polygon, GREEN, label=label)
+
             track_dir = track_dirs.setdefault(track_id, tracks_root / f"crack_{track_id:04d}")
-            track_frame_path = track_dir / f"frame_{frame_index:04d}.png"
+            track_frame_path = track_dir / f"frame_{global_frame_idx:04d}.png"
             _save_track_frame(
                 frame,
                 detection,
@@ -809,335 +944,362 @@ def _process_video(
                 edge_val,
                 shape_val,
                 track_frame_path,
-                forecast_polygon,
-            )
-            if collect_spans:
-                frame_span_map[frame_index].append((track_id, span))
-            frame_track_entries.append(
-                {
-                    "crack_id": track_id,
-                    "score": score,
-                    "components": {
-                        "confidence": conf_val,
-                        "size": size_val,
-                        "edge": edge_val,
-                        "shape": shape_val,
-                    },
-                    "track_frame_image": str(track_frame_path.relative_to(APP_ROOT)),
-                }
+                None,
             )
 
-        annotated_path = run_dir / f"frame_{frame_index:04d}.png"
+            if collect_spans:
+                frame_span_map[global_frame_idx].append((track_id, span))
+
+            frame_track_entries.append({
+                "crack_id": track_id,
+                "score": score,
+                "components": {
+                    "confidence": conf_val,
+                    "size": size_val,
+                    "edge": edge_val,
+                    "shape": shape_val,
+                },
+                "track_frame_image": str(track_frame_path.relative_to(APP_ROOT)),
+            })
+
+        # Save annotated frame
+        annotated_path = run_dir / f"frame_{global_frame_idx:04d}.png"
         cv2.imwrite(str(annotated_path), annotated)
 
-        frame_summaries.append(
-            {
-                "frame": frame_index,
-                "tracks": frame_track_entries,
-                "image_path": str(annotated_path.relative_to(APP_ROOT)),
-            }
-        )
+        frame_summaries.append({
+            "frame": global_frame_idx,
+            "tracks": frame_track_entries,
+            "image_path": str(annotated_path.relative_to(APP_ROOT)),
+        })
 
         prev_keypoints = keypoints
         prev_descriptors = descriptors
-        frame_index += 1
 
-    cap.release()
+    # Update window state for next iteration
+    window_state.next_track_id = next_track_id
+    window_state.global_frame_offset += len(frames)
 
-    frames_processed = frame_index
+    # Run post-processing on the window and track all merges
+    window_merge_map: Dict[int, int] = {}
+
+    if tracks and frame_shape_last:
+        # Merge split tracks
+        gap_bridging_debug_dir = run_dir / "gap_bridging_debug"
+        gap_bridging_debug_dir.mkdir(exist_ok=True)
+
+        merge_map = merge_split_tracks(
+            tracks,
+            frame_shape_last,
+            matcher,
+            frame_keypoint_data,
+            run_dir,
+            gap_bridging_debug_dir,
+        )
+
+        # Apply merge map and track merges
+        if merge_map:
+            window_merge_map.update(merge_map)
+            for merged_id, target_id in merge_map.items():
+                if merged_id in tracks and target_id in tracks:
+                    # Move spans from merged track to target track
+                    target_track = tracks[target_id]
+                    merged_track = tracks[merged_id]
+                    for span in merged_track.spans:
+                        target_track.add_span(span)
+
+                    # Update best paths
+                    merged_best = best_paths.pop(merged_id, None)
+                    if merged_best and (target_id not in best_paths or merged_best[0] > best_paths[target_id][0]):
+                        best_paths[target_id] = merged_best
+
+                    # Clean up
+                    del tracks[merged_id]
+
+        # Final deduplication and track which tracks are removed
+        tracks_before_dedup = set(tracks.keys())
+        tracks = deduplicate_tracks_final(
+            tracks,
+            frame_shape_last,
+            run_dir=run_dir,
+            frame_span_map=frame_span_map if collect_spans else None
+        )
+        tracks_after_dedup = set(tracks.keys())
+
+        # Track deduplication removals (we don't know the specific merge targets,
+        # so we'll mark them as "removed" in consolidation)
+        removed_by_dedup = tracks_before_dedup - tracks_after_dedup
+        for removed_id in removed_by_dedup:
+            window_merge_map[removed_id] = -1  # Special marker for dedup removal
+
+    return frame_summaries, tracks, best_paths, track_dirs, frame_span_map, window_merge_map
+
+
+def _update_persistent_tracks(
+    window_state: WindowState,
+    tracks: Dict[int, CrackTrack],
+    current_global_frame: int,
+) -> None:
+    """Update persistent track data for tracks that continue beyond this window."""
+    for track_id, track in tracks.items():
+        if track.spans:
+            latest_span = track.spans[-1]
+            # Convert descriptors to representative set (use first few for memory efficiency)
+            representative_descriptors = None
+            if latest_span.keypoint_descriptors is not None and len(latest_span.keypoint_descriptors) > 0:
+                # Take first 10 descriptors as representatives
+                max_descriptors = min(10, len(latest_span.keypoint_descriptors))
+                representative_descriptors = latest_span.keypoint_descriptors[:max_descriptors].copy()
+
+            window_state.persistent_tracks[track_id] = PersistentTrackData(
+                track_id=track_id,
+                last_position=latest_span.polygon[0] if latest_span.polygon else (0.0, 0.0),
+                representative_descriptors=representative_descriptors,
+                last_seen_frame=current_global_frame,
+                confidence_score=latest_span.score,
+                last_polygon=latest_span.polygon,
+                motion_vector=track.last_motion,
+            )
+
+
+def _consolidate_window_results(
+    window_state: WindowState,
+    frame_summaries: List[Dict[str, object]],
+    tracks: Dict[int, CrackTrack],
+    best_paths: Dict[int, Tuple[float, Path]],
+    track_dirs: Dict[int, Path],
+    frame_span_map: Optional[Dict[int, List[Tuple[int, object]]]] = None,
+    merge_map: Optional[Dict[int, int]] = None,
+) -> None:
+    """Consolidate results from current window into global state."""
+    # First, handle merged tracks by cleaning up old entries
+    if merge_map:
+        for merged_id, target_id in merge_map.items():
+            if target_id == -1:
+                # Special case: track was removed by deduplication
+                if merged_id in window_state.all_crack_data:
+                    logger.debug("Removing deduplicated track %d from global state", merged_id)
+                    del window_state.all_crack_data[merged_id]
+                if merged_id in window_state.global_best_paths:
+                    del window_state.global_best_paths[merged_id]
+                if merged_id in window_state.global_track_dirs:
+                    del window_state.global_track_dirs[merged_id]
+            else:
+                # Track was merged into another track
+                if merged_id in window_state.all_crack_data:
+                    logger.debug("Removing merged track %d from global state (merged into %d)", merged_id, target_id)
+                    del window_state.all_crack_data[merged_id]
+                if merged_id in window_state.global_best_paths:
+                    # Transfer best path if target doesn't have one or this one is better
+                    merged_best = window_state.global_best_paths.pop(merged_id)
+                    if target_id not in window_state.global_best_paths or merged_best[0] > window_state.global_best_paths[target_id][0]:
+                        window_state.global_best_paths[target_id] = merged_best
+                if merged_id in window_state.global_track_dirs:
+                    del window_state.global_track_dirs[merged_id]
+
+    # Add frame summaries
+    window_state.all_frame_summaries.extend(frame_summaries)
+
+    # Update crack data
+    for track_id, track in tracks.items():
+        if track_id not in window_state.all_crack_data:
+            window_state.all_crack_data[track_id] = {
+                "crack_id": track_id,
+                "spans": [],
+                "active": track.active,
+            }
+
+        # Add spans from this track
+        for span in track.spans:
+            span_data = {
+                "frame": span.frame,
+                "conf": span.confidence,
+                "area": span.area,
+                "bbox": list(map(float, span.bbox)),
+                "keypoints": span.keypoint_count,
+                "score": span.score,
+                "components": {
+                    "confidence": span.confidence_value,
+                    "size": span.size_value,
+                    "edge": span.edge_value,
+                },
+                "inferred": span.inferred,
+                "best": span.is_best,
+            }
+            window_state.all_crack_data[track_id]["spans"].append(span_data)
+
+        window_state.all_crack_data[track_id]["active"] = track.active
+
+    # Update best paths (keep the best across all windows)
+    for track_id, (score, path) in best_paths.items():
+        if track_id not in window_state.global_best_paths or score > window_state.global_best_paths[track_id][0]:
+            window_state.global_best_paths[track_id] = (score, path)
+
+    # Update track directories
+    window_state.global_track_dirs.update(track_dirs)
+
+    # Update frame span map if needed
+    if frame_span_map:
+        window_state.frame_span_map.update(frame_span_map)
+
+
+def _process_video(
+    video_path: Path,
+    frame_limit: Optional[int],
+    min_per_bucket: int,
+    video_options: Optional[VideoRenderOptions] = None,
+) -> Dict[str, object]:
+    """Process video using 30-frame sliding windows with complete pipeline per window."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise HTTPException(status_code=400, detail="Unable to open uploaded video")
+
+    run_dir = _ensure_output_dir()
+    base_fps = cap.get(cv2.CAP_PROP_FPS)
+    if not base_fps or base_fps <= 0:
+        base_fps = 30.0
+
+    # Initialize sliding window state
+    window_state = WindowState()
+    window_size = 30
+    frames_processed = 0
+    frame_shape_last: Optional[Tuple[int, int]] = None
+
+    try:
+        while True:
+            # Extract window of frames
+            frames = _extract_window_frames(cap, window_size, frame_limit)
+            if not frames:
+                break
+
+            # Update frame limit tracking
+            current_frame_count = len(frames)
+            if frame_limit is not None and frames_processed + current_frame_count > frame_limit:
+                # Trim frames to respect frame limit
+                frames = frames[:frame_limit - frames_processed]
+                current_frame_count = len(frames)
+
+            if not frames:
+                break
+
+            logger.debug("Processing window: frames %d-%d (%d frames)",
+                        frames_processed, frames_processed + current_frame_count - 1, current_frame_count)
+
+            # Process this window through complete pipeline
+            frame_summaries, tracks, best_paths, track_dirs, window_frame_span_map, window_merge_map = _process_window(
+                frames,
+                window_state,
+                run_dir,
+                min_per_bucket,
+                video_options,
+            )
+
+            # Update frame shape tracking
+            if frames:
+                frame_shape_last = frames[0].shape[:2]
+
+            # Consolidate results into global state
+            _consolidate_window_results(
+                window_state,
+                frame_summaries,
+                tracks,
+                best_paths,
+                track_dirs,
+                window_frame_span_map if video_options is not None else None,
+                window_merge_map,
+            )
+
+            # Update persistent track data for next window
+            current_global_frame = window_state.global_frame_offset - 1  # Last frame of current window
+            _update_persistent_tracks(window_state, tracks, current_global_frame)
+
+            # Clean up old persistent tracks (conservative 15-frame threshold)
+            tracks_to_remove = []
+            for track_id, persistent_track in window_state.persistent_tracks.items():
+                if current_global_frame - persistent_track.last_seen_frame > 15:
+                    tracks_to_remove.append(track_id)
+
+            for track_id in tracks_to_remove:
+                del window_state.persistent_tracks[track_id]
+                logger.debug("Removed persistent track %d (not seen for >15 frames)", track_id)
+
+            frames_processed += current_frame_count
+
+            # Check if we've hit frame limit
+            if frame_limit is not None and frames_processed >= frame_limit:
+                break
+
+    finally:
+        cap.release()
 
     if frames_processed == 0:
         raise HTTPException(status_code=400, detail="Uploaded video contained no readable frames")
 
-    # Create debug directory for gap bridging
-    gap_bridging_debug_dir = run_dir / "gap_bridging_debug"
-    gap_bridging_debug_dir.mkdir(exist_ok=True)
-
-    merge_map = merge_split_tracks(
-        tracks,
-        frame_shape_last or (0, 0),
-        matcher,
-        frame_keypoint_data,
-        run_dir,
-        gap_bridging_debug_dir,
-    )
-    if merge_map:
-        def _resolve_target(track_id: int) -> int:
-            seen: set[int] = set()
-            current = track_id
-            while current in merge_map and current not in seen:
-                seen.add(current)
-                current = merge_map[current]
-            return current
-
-        final_map: Dict[int, int] = {
-            merged_id: _resolve_target(target_id)
-            for merged_id, target_id in merge_map.items()
-        }
-
-        path_replacements: Dict[str, str] = {}
-
-        for merged_id, target_id in final_map.items():
-            merged_best = best_paths.pop(merged_id, None)
-            if merged_best:
-                target_best = best_paths.get(target_id)
-                if target_best is None or merged_best[0] > target_best[0]:
-                    best_paths[target_id] = merged_best
-
-            merged_dir = track_dirs.pop(merged_id, None)
-            target_dir = track_dirs.get(target_id)
-            if merged_dir is None:
-                continue
-
-            if target_dir is None:
-                target_dir = tracks_root / f"crack_{target_id:04d}"
-                target_dir.mkdir(parents=True, exist_ok=True)
-                track_dirs[target_id] = target_dir
-
-            if merged_dir.exists():
-                for file_path in sorted(merged_dir.glob("*.png")):
-                    old_rel = str(file_path.relative_to(APP_ROOT))
-                    dest_path = target_dir / file_path.name
-                    if dest_path.exists():
-                        stem = dest_path.stem
-                        suffix = dest_path.suffix
-                        counter = 1
-                        while True:
-                            candidate = target_dir / f"{stem}_m{counter}{suffix}"
-                            if not candidate.exists():
-                                dest_path = candidate
-                                break
-                            counter += 1
-                    file_path.rename(dest_path)
-                    path_replacements[old_rel] = str(dest_path.relative_to(APP_ROOT))
-                try:
-                    merged_dir.rmdir()
-                except OSError:
-                    pass
-
-        if final_map:
-            for frame_entry in frame_summaries:
-                for track_entry in frame_entry["tracks"]:
-                    old_id = track_entry["crack_id"]
-                    new_id = final_map.get(old_id)
-                    if new_id is not None:
-                        track_entry["crack_id"] = new_id
-                    rel_path = track_entry.get("track_frame_image")
-                    if isinstance(rel_path, str) and rel_path in path_replacements:
-                        track_entry["track_frame_image"] = path_replacements[rel_path]
-            if collect_spans:
-                for frame_id, items in frame_span_map.items():
-                    for idx, (old_id, span) in enumerate(items):
-                        new_id = final_map.get(old_id)
-                        if new_id is not None:
-                            items[idx] = (new_id, span)
-
-    if collect_spans:
-        # Remove references to obsolete track IDs in case they were fully merged away
-        valid_ids = set(tracks.keys())
-        for frame_id, items in frame_span_map.items():
-            frame_span_map[frame_id] = [
-                (tid, span) for tid, span in items if tid in valid_ids
-            ]
-
-    # Final atom-based deduplication
-    tracks_before_dedup = set(tracks.keys())
-    tracks = deduplicate_tracks_final(
-        tracks,
-        frame_shape_last or (0, 0),
-        run_dir=run_dir,
-        frame_span_map=frame_span_map if collect_spans else None
-    )
-    tracks_after_dedup = set(tracks.keys())
-    removed_by_dedup = tracks_before_dedup - tracks_after_dedup
-
-    # Update frame_span_map after final deduplication
-    if collect_spans:
-        final_valid_ids = set(tracks.keys())
-        for frame_id, items in frame_span_map.items():
-            frame_span_map[frame_id] = [
-                (tid, span) for tid, span in items if tid in final_valid_ids
-            ]
-
-    # Post-deduplication cleanup and regeneration of final outputs
-    if removed_by_dedup:
-        logger.info("Post-deduplication cleanup: %d tracks removed by final deduplication", len(removed_by_dedup))
-
-        # Clean up best frames and track dirs for removed tracks
-        for removed_track_id in removed_by_dedup:
-            # Remove from best_paths
-            removed_best = best_paths.pop(removed_track_id, None)
-            if removed_best and removed_best[1] and removed_best[1].exists():
-                logger.debug("Removing obsolete best frame: %s", removed_best[1])
-                removed_best[1].unlink()
-
-            # Clean up track directory
-            removed_dir = track_dirs.pop(removed_track_id, None)
-            if removed_dir and removed_dir.exists():
-                logger.debug("Removing obsolete track directory: %s", removed_dir)
-                import shutil
-                shutil.rmtree(removed_dir)
-
-        # Create new video reader for regeneration
-        frame_reader = cv2.VideoCapture(str(video_path))
-        if not frame_reader.isOpened():
-            logger.warning("Could not open video for post-deduplication regeneration")
-            frame_reader = None
-
-        try:
-            # Regenerate best frames for final tracks (in case merging changed the best spans)
-            logger.info("Regenerating best frames for final %d tracks", len(tracks))
-            for track_id, track in tracks.items():
-                best_span = select_best_frame(track, frame_shape_last or (0, 0))
-                if best_span:
-                    # Find the frame for this best span
-                    best_frame_data = None
-                    if frame_reader:
-                        try:
-                            frame_reader.set(cv2.CAP_PROP_POS_FRAMES, best_span.frame)
-                            ret, best_frame = frame_reader.read()
-                            if ret:
-                                best_frame_data = best_frame
-                        except:
-                            logger.warning("Could not read frame %d for best frame regeneration", best_span.frame)
-
-                if best_frame_data is not None:
-                    # Regenerate best frame image
-                    score = best_span.score
-                    conf_val = best_span.confidence_value
-                    size_val = best_span.size_value
-                    edge_val = best_span.edge_value
-                    shape_val = best_span.shape_value
-
-                    best_path = _save_best_frame(
-                        run_dir,
-                        best_frame_data,
-                        track_id,
-                        best_span.polygon,
-                        score,
-                        conf_val,
-                        size_val,
-                        edge_val,
-                        shape_val,
-                    )
-                    best_paths[track_id] = (score, best_path)
-                    logger.debug("Regenerated best frame for track %d: score=%.2f, frame=%d",
-                               track_id, score, best_span.frame)
-
-            # Regenerate track directories for final tracks (in case spans were merged)
-            logger.info("Regenerating track directories for final tracks")
-            for track_id, track in tracks.items():
-                track_dir = tracks_root / f"crack_{track_id:04d}"
-
-                # If track directory doesn't exist or is incomplete, regenerate it
-                if track_id not in track_dirs or not track_dir.exists():
-                    track_dir.mkdir(parents=True, exist_ok=True)
-                    track_dirs[track_id] = track_dir
-
-                    # Regenerate all track frames for this final track
-                    for span in track.spans:
-                        if frame_reader:
-                            try:
-                                frame_reader.set(cv2.CAP_PROP_POS_FRAMES, span.frame)
-                                ret, frame_data = frame_reader.read()
-                                if ret:
-                                    # Create detection object for this span
-                                    detection = build_crack_detection(
-                                        frame_index=span.frame,
-                                        polygon=span.polygon,
-                                        confidence=span.confidence,
-                                        keypoint_indices=span.keypoint_indices,
-                                        keypoint_points=span.keypoint_points,
-                                        keypoint_descriptors=span.keypoint_descriptors,
-                                    )
-
-                                    track_frame_path = track_dir / f"frame_{span.frame:04d}.png"
-                                    _save_track_frame(
-                                        frame_data,
-                                        detection,
-                                        track_id,
-                                        span.score,
-                                        span.confidence_value,
-                                        span.size_value,
-                                        span.edge_value,
-                                        span.shape_value,
-                                        track_frame_path,
-                                        span.polygon,  # No forecast polygon for final output
-                                    )
-                                    logger.debug("Regenerated track frame for track %d: frame=%d",
-                                               track_id, span.frame)
-                            except Exception as e:
-                                logger.warning("Could not regenerate frame %d for track %d: %s",
-                                             span.frame, track_id, e)
-
-        finally:
-            # Clean up frame reader
-            if frame_reader:
-                frame_reader.release()
-
+    # Generate final crack payload from consolidated data
     crack_payload: List[Dict[str, object]] = []
-    for track_id, track in sorted(tracks.items(), key=lambda item: item[0]):
-        spans_payload = []
-        for span in track.spans:
-            spans_payload.append(
-                {
-                    "frame": span.frame,
-                    "conf": span.confidence,
-                    "area": span.area,
-                    "bbox": list(map(float, span.bbox)),
-                    "keypoints": span.keypoint_count,
-                    "score": span.score,
-                    "components": {
-                        "confidence": span.confidence_value,
-                        "size": span.size_value,
-                        "edge": span.edge_value,
-                    },
-                    "inferred": span.inferred,
-                    "best": span.is_best,
-                }
-            )
-        best_span = select_best_frame(track, frame_shape_last or (0, 0))
-        best_path = best_paths.get(track_id, (None, None))[1]
-        track_dir = track_dirs.get(track_id)
-        crack_payload.append(
-            {
-                "crack_id": track_id,
-                "frames": spans_payload,
-                "best": {
-                    "frame": best_span.frame if best_span else None,
-                    "score": best_span.score if best_span else None,
-                    "components": {
-                        "confidence": best_span.confidence_value if best_span else None,
-                        "size": best_span.size_value if best_span else None,
-                        "edge": best_span.edge_value if best_span else None,
-                    },
-                    "image_path": str(best_path.relative_to(APP_ROOT)) if best_path else None,
+    for track_id, crack_data in sorted(window_state.all_crack_data.items(), key=lambda item: item[0]):
+        # Sort spans by frame number
+        crack_data["spans"].sort(key=lambda span: span["frame"])
+
+        # Find best span
+        best_span_data = None
+        best_score = -1.0
+        for span in crack_data["spans"]:
+            if span["score"] > best_score:
+                best_score = span["score"]
+                best_span_data = span
+
+        # Get best frame path and track directory
+        best_path = window_state.global_best_paths.get(track_id, (None, None))[1]
+        track_dir = window_state.global_track_dirs.get(track_id)
+
+        crack_payload.append({
+            "crack_id": track_id,
+            "frames": crack_data["spans"],
+            "best": {
+                "frame": best_span_data["frame"] if best_span_data else None,
+                "score": best_span_data["score"] if best_span_data else None,
+                "components": best_span_data["components"] if best_span_data else {
+                    "confidence": None, "size": None, "edge": None
                 },
-                "active": track.active,
-                "track_folder": str(track_dir.relative_to(APP_ROOT)) if track_dir else None,
-            }
-        )
+                "image_path": str(best_path.relative_to(APP_ROOT)) if best_path else None,
+            },
+            "active": crack_data["active"],
+            "track_folder": str(track_dir.relative_to(APP_ROOT)) if track_dir else None,
+        })
 
+    # Generate highlight video if requested
     highlight_video_path: Optional[Path] = None
-    if video_options is not None and frame_span_map:
-        highlight_video_path = _export_track_video(
-            video_path,
-            run_dir,
-            frame_span_map,
-            video_options,
-            base_fps,
-            frame_shape_last,
-            frames_processed,
-        )
+    if video_options is not None:
+        logger.info("Generating highlight video: %d frame spans available", len(window_state.frame_span_map))
+        if window_state.frame_span_map:
+            highlight_video_path = _export_track_video(
+                video_path,
+                run_dir,
+                window_state.frame_span_map,
+                video_options,
+                base_fps,
+                frame_shape_last,
+                frames_processed,
+            )
+            if highlight_video_path:
+                logger.info("Highlight video generated: %s", highlight_video_path)
+            else:
+                logger.warning("Highlight video generation failed")
+        else:
+            logger.warning("No frame span data available for video generation")
 
+    # Return results in same format as original
     result: Dict[str, object] = {
         "frames_processed": frames_processed,
         "output_dir": str(run_dir.relative_to(APP_ROOT)),
-        "frames": frame_summaries,
+        "frames": window_state.all_frame_summaries,
         "cracks": crack_payload,
     }
     if highlight_video_path is not None:
         result["highlight_video"] = str(highlight_video_path.relative_to(APP_ROOT))
+
+    logger.info("Sliding window processing complete: %d frames, %d tracks",
+               frames_processed, len(crack_payload))
     return result
 
 

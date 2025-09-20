@@ -26,6 +26,7 @@ try:  # pragma: no cover - allow running as module or script
         associate_detections,
         build_crack_detection,
         compute_detection_score,
+        deduplicate_tracks_final,
         detect_cracks_frame,
         infer_missing_span,
         merge_split_tracks,
@@ -41,6 +42,7 @@ except ImportError:  # pragma: no cover
         associate_detections,
         build_crack_detection,
         compute_detection_score,
+        deduplicate_tracks_final,
         detect_cracks_frame,
         infer_missing_span,
         merge_split_tracks,
@@ -55,11 +57,11 @@ MODEL_WEIGHTS = "best-16-500-epoch.pt"
 YOLO_TILE_SIZE = 1024
 YOLO_OVERLAP = 0.5
 YOLO_CONFIDENCE = 0.5
-KEYPOINT_LIMIT_RATIO_BASE = 4.5
+KEYPOINT_LIMIT_RATIO_BASE = 6
 KEYPOINT_LIMIT_RATIO_MAX = 8.0
 KEYPOINT_LIMIT_RATIO_EDGE_BOOST = 2.0
 KEYPOINT_LIMIT_RATIO_LOW_BOOST = 1.5
-MIN_KEYPOINTS_PER_BUCKET = 3
+MIN_KEYPOINTS_PER_BUCKET = 4
 MIN_KEYPOINTS_PER_BUCKET_LOW_TEXTURE = 5
 MAX_MIN_KEYPOINTS_PER_BUCKET = 2000
 GRID_ROWS = 5
@@ -101,14 +103,45 @@ def _create_matcher() -> cv2.FlannBasedMatcher:
     return cv2.FlannBasedMatcher(index_params, search_params)
 
 
+def _accentuate_crack_features(image: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Boost contrast of crack-like textures and return an accompanying mask."""
+    kernel_large = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+    kernel_small = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+
+    blackhat = cv2.morphologyEx(image, cv2.MORPH_BLACKHAT, kernel_large)
+    gradient = cv2.morphologyEx(image, cv2.MORPH_GRADIENT, kernel_small)
+    laplacian = cv2.Laplacian(image, cv2.CV_16S, ksize=3)
+    laplacian = cv2.convertScaleAbs(laplacian)
+
+    boosted = cv2.addWeighted(image, 0.65, blackhat, 0.9, 0)
+    boosted = cv2.addWeighted(boosted, 1.0, gradient, 0.45, 0)
+    boosted = cv2.addWeighted(boosted, 1.0, laplacian, 0.35, 0)
+    boosted = cv2.GaussianBlur(boosted, (3, 3), 0)
+    boosted = cv2.normalize(boosted, None, 0, 255, cv2.NORM_MINMAX)
+
+    texture_seed = cv2.add(blackhat, laplacian)
+    _, texture_mask = cv2.threshold(
+        texture_seed,
+        0,
+        255,
+        cv2.THRESH_BINARY | cv2.THRESH_OTSU,
+    )
+    texture_mask = cv2.morphologyEx(texture_mask, cv2.MORPH_DILATE, kernel_small, iterations=1)
+
+    return boosted.astype(np.uint8), texture_mask
+
+
 def _preprocess_frame(frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (5, 5), 0)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(gray)
-    edges = cv2.Canny(enhanced, 50, 150)
-    mask = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
-    return enhanced, mask
+    boosted, texture_mask = _accentuate_crack_features(enhanced)
+
+    edges = cv2.Canny(boosted, 40, 120)
+    mask = cv2.bitwise_or(edges, texture_mask)
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+    return boosted, mask
 
 
 def _select_balanced_indices(keypoints: List[cv2.KeyPoint], limit: int, min_per_bucket: int, frame_shape: Tuple[int, int]) -> List[int]:
@@ -547,11 +580,17 @@ def _process_video(
             detections.append(det)
 
         active_tracks = {tid: track for tid, track in tracks.items() if track.active or track.missed_frames == 1}
+
+        # Create debug directory for this frame's track association
+        debug_dir = run_dir / "track_association_debug"
+        debug_dir.mkdir(exist_ok=True)
+
         association, new_indices, unmatched_tracks = associate_detections(
             active_tracks,
             detections,
             keypoint_pairs,
             frame.shape[:2],
+            debug_dir,
         )
 
         annotated = frame.copy()
@@ -810,12 +849,17 @@ def _process_video(
     if frames_processed == 0:
         raise HTTPException(status_code=400, detail="Uploaded video contained no readable frames")
 
+    # Create debug directory for gap bridging
+    gap_bridging_debug_dir = run_dir / "gap_bridging_debug"
+    gap_bridging_debug_dir.mkdir(exist_ok=True)
+
     merge_map = merge_split_tracks(
         tracks,
         frame_shape_last or (0, 0),
         matcher,
         frame_keypoint_data,
         run_dir,
+        gap_bridging_debug_dir,
     )
     if merge_map:
         def _resolve_target(track_id: int) -> int:
@@ -895,6 +939,141 @@ def _process_video(
             frame_span_map[frame_id] = [
                 (tid, span) for tid, span in items if tid in valid_ids
             ]
+
+    # Final atom-based deduplication
+    tracks_before_dedup = set(tracks.keys())
+    tracks = deduplicate_tracks_final(
+        tracks,
+        frame_shape_last or (0, 0),
+        run_dir=run_dir,
+        frame_span_map=frame_span_map if collect_spans else None
+    )
+    tracks_after_dedup = set(tracks.keys())
+    removed_by_dedup = tracks_before_dedup - tracks_after_dedup
+
+    # Update frame_span_map after final deduplication
+    if collect_spans:
+        final_valid_ids = set(tracks.keys())
+        for frame_id, items in frame_span_map.items():
+            frame_span_map[frame_id] = [
+                (tid, span) for tid, span in items if tid in final_valid_ids
+            ]
+
+    # Post-deduplication cleanup and regeneration of final outputs
+    if removed_by_dedup:
+        logger.info("Post-deduplication cleanup: %d tracks removed by final deduplication", len(removed_by_dedup))
+
+        # Clean up best frames and track dirs for removed tracks
+        for removed_track_id in removed_by_dedup:
+            # Remove from best_paths
+            removed_best = best_paths.pop(removed_track_id, None)
+            if removed_best and removed_best[1] and removed_best[1].exists():
+                logger.debug("Removing obsolete best frame: %s", removed_best[1])
+                removed_best[1].unlink()
+
+            # Clean up track directory
+            removed_dir = track_dirs.pop(removed_track_id, None)
+            if removed_dir and removed_dir.exists():
+                logger.debug("Removing obsolete track directory: %s", removed_dir)
+                import shutil
+                shutil.rmtree(removed_dir)
+
+        # Create new video reader for regeneration
+        frame_reader = cv2.VideoCapture(str(video_path))
+        if not frame_reader.isOpened():
+            logger.warning("Could not open video for post-deduplication regeneration")
+            frame_reader = None
+
+        try:
+            # Regenerate best frames for final tracks (in case merging changed the best spans)
+            logger.info("Regenerating best frames for final %d tracks", len(tracks))
+            for track_id, track in tracks.items():
+                best_span = select_best_frame(track, frame_shape_last or (0, 0))
+                if best_span:
+                    # Find the frame for this best span
+                    best_frame_data = None
+                    if frame_reader:
+                        try:
+                            frame_reader.set(cv2.CAP_PROP_POS_FRAMES, best_span.frame)
+                            ret, best_frame = frame_reader.read()
+                            if ret:
+                                best_frame_data = best_frame
+                        except:
+                            logger.warning("Could not read frame %d for best frame regeneration", best_span.frame)
+
+                if best_frame_data is not None:
+                    # Regenerate best frame image
+                    score = best_span.score
+                    conf_val = best_span.confidence_value
+                    size_val = best_span.size_value
+                    edge_val = best_span.edge_value
+                    shape_val = best_span.shape_value
+
+                    best_path = _save_best_frame(
+                        run_dir,
+                        best_frame_data,
+                        track_id,
+                        best_span.polygon,
+                        score,
+                        conf_val,
+                        size_val,
+                        edge_val,
+                        shape_val,
+                    )
+                    best_paths[track_id] = (score, best_path)
+                    logger.debug("Regenerated best frame for track %d: score=%.2f, frame=%d",
+                               track_id, score, best_span.frame)
+
+            # Regenerate track directories for final tracks (in case spans were merged)
+            logger.info("Regenerating track directories for final tracks")
+            for track_id, track in tracks.items():
+                track_dir = tracks_root / f"crack_{track_id:04d}"
+
+                # If track directory doesn't exist or is incomplete, regenerate it
+                if track_id not in track_dirs or not track_dir.exists():
+                    track_dir.mkdir(parents=True, exist_ok=True)
+                    track_dirs[track_id] = track_dir
+
+                    # Regenerate all track frames for this final track
+                    for span in track.spans:
+                        if frame_reader:
+                            try:
+                                frame_reader.set(cv2.CAP_PROP_POS_FRAMES, span.frame)
+                                ret, frame_data = frame_reader.read()
+                                if ret:
+                                    # Create detection object for this span
+                                    detection = build_crack_detection(
+                                        frame_index=span.frame,
+                                        polygon=span.polygon,
+                                        confidence=span.confidence,
+                                        keypoint_indices=span.keypoint_indices,
+                                        keypoint_points=span.keypoint_points,
+                                        keypoint_descriptors=span.keypoint_descriptors,
+                                    )
+
+                                    track_frame_path = track_dir / f"frame_{span.frame:04d}.png"
+                                    _save_track_frame(
+                                        frame_data,
+                                        detection,
+                                        track_id,
+                                        span.score,
+                                        span.confidence_value,
+                                        span.size_value,
+                                        span.edge_value,
+                                        span.shape_value,
+                                        track_frame_path,
+                                        span.polygon,  # No forecast polygon for final output
+                                    )
+                                    logger.debug("Regenerated track frame for track %d: frame=%d",
+                                               track_id, span.frame)
+                            except Exception as e:
+                                logger.warning("Could not regenerate frame %d for track %d: %s",
+                                             span.frame, track_id, e)
+
+        finally:
+            # Clean up frame reader
+            if frame_reader:
+                frame_reader.release()
 
     crack_payload: List[Dict[str, object]] = []
     for track_id, track in sorted(tracks.items(), key=lambda item: item[0]):

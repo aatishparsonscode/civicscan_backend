@@ -21,6 +21,7 @@ from phase0_extraction import extract_frames, get_video_metadata
 from phase1_yolo import process_all_frames
 from phase2_cleanup import process_all_frames_cleanup
 from phase3_keypoints import process_all_frame_pairs_keypoints
+from phase3_5_dense_flow import process_all_frames_dense_flow
 from phase4_tracking import track_cracks_across_frames
 from utils import create_output_directories
 
@@ -88,7 +89,7 @@ class ProcessingStatus(BaseModel):
 class PipelineConfig(BaseModel):
     model_path: Optional[str] = DEFAULT_MODEL_PATH
     run_all_phases: bool = True
-    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase4"]
+    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4"]
     frame_start: Optional[int] = 1  # Frame number to start from (1-indexed)
     max_frames: Optional[int] = None  # Maximum number of frames to process
 
@@ -345,16 +346,32 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 job["results"]["phase3"] = phase3_results
                 logger.info(f"Job {job_id}: Phase 3 complete - {phase3_results['total_matches']} matches")
 
+            # Phase 3.5: Dense Optical Flow
+            if config.run_all_phases or "phase3_5" in (config.phases_to_run or []):
+                logger.info(f"Job {job_id}: Starting Phase 3.5 - Dense Optical Flow")
+                job["phase"] = "phase3_5"
+
+                phase3_5_results = process_all_frames_dense_flow(
+                    keypoints_dir="keypoint_traces",
+                    output_dir="keypoint_traces/dense_flow"
+                )
+                job["results"]["phase3_5"] = phase3_5_results
+                logger.info(f"Job {job_id}: Phase 3.5 complete - {phase3_5_results['processed_pairs']} flow fields")
+
             # Phase 4: Crack Tracking
             if config.run_all_phases or "phase4" in (config.phases_to_run or []):
                 logger.info(f"Job {job_id}: Starting Phase 4 - Crack Tracking")
                 job["phase"] = "phase4"
 
+                # Check if dense flow is available
+                dense_flow_dir = "keypoint_traces/dense_flow" if os.path.exists("keypoint_traces/dense_flow") else None
+
                 phase4_results = track_cracks_across_frames(
                     frames_dir="video_frames",
                     cleaned_dir="cleaned_detections",
                     keypoints_dir="keypoint_traces",
-                    output_dir="tracks"
+                    output_dir="tracks",
+                    dense_flow_dir=dense_flow_dir
                 )
                 job["results"]["phase4"] = phase4_results
                 logger.info(f"Job {job_id}: Phase 4 complete - {phase4_results['total_tracks']} tracks")
@@ -542,6 +559,6 @@ if __name__ == "__main__":
         "app:app",
         host="0.0.0.0",
         port=8000,
-        reload=True,
+        reload=False,
         log_level="info"
     )

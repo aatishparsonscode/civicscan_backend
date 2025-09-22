@@ -37,6 +37,14 @@ LOCAL_MOTION_ANGLE_THRESHOLD = 45       # degrees tolerance for motion direction
 LOCAL_MOTION_MAGNITUDE_RATIO = 10.0     # very loose magnitude constraint (10x median)
 LOCAL_RANSAC_MIN_VECTORS = 3            # minimum vectors per region
 
+# Dense optical flow estimation (Phase 3.5)
+DENSE_FLOW_PATCH_SIZE_FRAC = 0.075       # 7.5% x 7.5% patches
+DENSE_FLOW_OVERLAP_FRAC = 0.5            # 50% overlap between patches
+DENSE_FLOW_SEARCH_RADIUS_FRAC = 0.10     # 10% search radius for matches
+DENSE_FLOW_MIN_MATCHES = 5               # minimum matches per patch
+DENSE_FLOW_AFFINE_THRESHOLD = 8          # upgrade to affine model threshold
+SPARSE_GRID_SPACING_FRAC = 0.02          # 2% spacing for sparse grid (64px for 4K)
+
 # Output directories
 OUTPUT_DIRS = [
     "video_frames",
@@ -46,12 +54,14 @@ OUTPUT_DIRS = [
     "keypoint_traces/pairs",
     "keypoint_traces/stats",
     "keypoint_traces/scales",
+    "keypoint_traces/dense_flow",
     "tracks"
 ]
 
 # Feature detection limits per scale
 FEATURE_LIMITS = {
     1.0: 4000,
+    0.75: 3500,
     0.5: 3000,
     0.25: 2000,
     0.125: 1000,
@@ -61,3 +71,26 @@ FEATURE_LIMITS = {
 # Bipartite matching weights
 MATCHING_ALPHA = 1.0    # keypoint count weight
 MATCHING_BETA = 10.0    # IoU weight
+
+# Pixel-based polygon association tracking
+MIN_SHARED_PIXELS_PERCENTAGE = 0.05    # 5% of source polygon
+MIN_FRAME_AREA_PERCENTAGE = 0.0001     # 0.01% of frame area
+
+# Enhanced visualization parameters
+TRACK_COLOR_ALPHA = 0.6                # Transparency for track polygons
+OVERLAP_HIGHLIGHT_COLOR = (0, 255, 255)  # Bright cyan for overlapping pixels
+GHOST_POLYGON_ALPHA = 0.3              # Transparency for previous frame polygons
+SHOW_PIXEL_VECTORS = True              # Whether to show dense flow vectors
+VECTOR_SUBSAMPLE_RATE = 0.01           # Show 1% of flow vectors for clarity
+TIMELINE_HEIGHT = 150                  # Height per frame in timeline visualizations
+
+# Regional motion interpolation parameters
+REGIONAL_GRID_SIZE = 3                 # 3x3 grid for regional motion analysis
+REGIONAL_SAME_WEIGHT = 1.0             # Weight for patches in same region
+REGIONAL_ADJACENT_WEIGHT = 0.5         # Weight for patches in adjacent regions
+REGIONAL_DISTANT_WEIGHT = 0.1          # Weight for patches in distant regions (noise cancellation)
+REGIONAL_MIN_PATCHES = 1               # Minimum patches required for interpolation
+
+# Pixel overlap tracking parameters (no minimum thresholds)
+RECORD_ALL_PIXEL_OVERLAPS = True       # Record any pixel overlap (no minimum thresholds)
+POST_FILTER_STRATEGY = "all"           # Options: "all", "highest_percentage", "highest_absolute"

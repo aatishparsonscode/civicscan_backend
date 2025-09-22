@@ -1,0 +1,9 @@
+# Minimal requirements that should work with Python 3.13
+fastapi
+uvicorn
+python-multipart
+Pillow
+pydantic
+
+# Install these separately if needed:
+# pip install --only-binary=all opencv-python numpy shapely ultralytics

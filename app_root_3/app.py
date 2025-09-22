@@ -1,0 +1,547 @@
+"""
+CivicScan FastAPI Application - 4-Phase Computer Vision Pipeline for Crack Detection and Tracking
+"""
+import os
+import logging
+import asyncio
+from pathlib import Path
+from typing import Optional, Dict, Any, List
+import uuid
+import shutil
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import uvicorn
+
+# Import our pipeline modules
+from phase0_extraction import extract_frames, get_video_metadata
+from phase1_yolo import process_all_frames
+from phase2_cleanup import process_all_frames_cleanup
+from phase3_keypoints import process_all_frame_pairs_keypoints
+from phase4_tracking import track_cracks_across_frames
+from utils import create_output_directories
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# FastAPI app initialization
+app = FastAPI(
+    title="CivicScan API",
+    description="Computer vision pipeline for crack detection and tracking in infrastructure",
+    version="1.0.0"
+)
+
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Global state for tracking processing jobs
+processing_jobs: Dict[str, Dict[str, Any]] = {}
+
+# Default model path (updated per user's request)
+DEFAULT_MODEL_PATH = "best-16-500-epoch.pt"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize application on startup and cleanup on shutdown."""
+    logger.info("Starting CivicScan API")
+
+    # Create output directories
+    create_output_directories()
+
+    # Check if default model exists
+    if not os.path.exists(DEFAULT_MODEL_PATH):
+        logger.warning(f"Default model not found: {DEFAULT_MODEL_PATH}")
+    else:
+        logger.info(f"Default model found: {DEFAULT_MODEL_PATH}")
+
+    yield
+
+    # Cleanup on shutdown
+    logger.info("Shutting down CivicScan API")
+
+
+# Pydantic models for API requests/responses
+class ProcessingStatus(BaseModel):
+    job_id: str
+    status: str  # "pending", "running", "completed", "failed"
+    phase: Optional[str] = None
+    progress: Optional[float] = None
+    message: Optional[str] = None
+    results: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+class PipelineConfig(BaseModel):
+    model_path: Optional[str] = DEFAULT_MODEL_PATH
+    run_all_phases: bool = True
+    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase4"]
+    frame_start: Optional[int] = 1  # Frame number to start from (1-indexed)
+    max_frames: Optional[int] = None  # Maximum number of frames to process
+
+
+class VideoMetadata(BaseModel):
+    fps: float
+    width: int
+    height: int
+    frame_count: int
+    duration_seconds: float
+
+
+@app.get("/")
+async def root():
+    """Root endpoint."""
+    return {
+        "message": "CivicScan API - Infrastructure Crack Detection and Tracking",
+        "version": "1.0.0",
+        "phases": [
+            "Phase 0: Video Frame Extraction",
+            "Phase 1: Tiled YOLO Inference",
+            "Phase 2: Polygon Cleanup and Filtering",
+            "Phase 3: Multi-scale Keypoint Matching",
+            "Phase 4: Cross-frame Crack Tracking"
+        ]
+    }
+
+
+@app.post("/upload-video", response_model=Dict[str, str])
+async def upload_video(file: UploadFile = File(...)):
+    """
+    Upload a video file for processing.
+
+    Args:
+        file: Video file to upload
+
+    Returns:
+        Dictionary with job_id and upload status
+    """
+    # Validate file type
+    if not file.content_type or not file.content_type.startswith('video/'):
+        raise HTTPException(status_code=400, detail="File must be a video")
+
+    # Generate job ID
+    job_id = str(uuid.uuid4())
+
+    # Create job directory
+    job_dir = f"jobs/{job_id}"
+    os.makedirs(job_dir, exist_ok=True)
+
+    # Determine file extension from original filename or content type
+    original_filename = file.filename or "video"
+    if "." in original_filename:
+        file_extension = original_filename.split(".")[-1].lower()
+    else:
+        # Map content types to extensions
+        content_type_map = {
+            "video/mp4": "mp4",
+            "video/avi": "avi",
+            "video/mov": "mov",
+            "video/quicktime": "mov",
+            "video/x-msvideo": "avi",
+            "video/webm": "webm"
+        }
+        file_extension = content_type_map.get(file.content_type, "mp4")
+
+    # Save uploaded file with correct extension
+    video_path = os.path.join(job_dir, f"input_video.{file_extension}")
+    try:
+        with open(video_path, "wb") as buffer:
+            content = await file.read()
+            buffer.write(content)
+    except Exception as e:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Failed to save video: {str(e)}")
+
+    # Test if OpenCV can read the video
+    import cv2
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Video file format not supported by OpenCV. Please use MP4, AVI, or MOV format."
+        )
+    cap.release()
+
+    # Initialize job status
+    processing_jobs[job_id] = {
+        "status": "uploaded",
+        "video_path": video_path,
+        "job_dir": job_dir,
+        "created_at": asyncio.get_event_loop().time()
+    }
+
+    logger.info(f"Video uploaded for job {job_id}: {file.filename} -> {video_path}")
+
+    return {"job_id": job_id, "status": "uploaded", "message": "Video uploaded successfully"}
+
+
+@app.get("/video-metadata/{job_id}", response_model=VideoMetadata)
+async def get_video_metadata_endpoint(job_id: str):
+    """
+    Get metadata for uploaded video.
+
+    Args:
+        job_id: Job identifier
+
+    Returns:
+        Video metadata
+    """
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = processing_jobs[job_id]
+    video_path = job.get("video_path")
+
+    if not video_path or not os.path.exists(video_path):
+        raise HTTPException(status_code=404, detail="Video file not found")
+
+    try:
+        metadata = get_video_metadata(video_path)
+        return VideoMetadata(**metadata)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to get video metadata: {str(e)}")
+
+
+@app.post("/process/{job_id}")
+async def start_processing(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    config: PipelineConfig = PipelineConfig()
+):
+    """
+    Start processing pipeline for uploaded video.
+
+    Args:
+        job_id: Job identifier
+        background_tasks: FastAPI background tasks
+        config: Pipeline configuration
+
+    Returns:
+        Processing status
+    """
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = processing_jobs[job_id]
+
+    if job["status"] not in ["uploaded", "failed"]:
+        raise HTTPException(status_code=400, detail=f"Job already {job['status']}")
+
+    # Validate frame limit parameters
+    if config.frame_start is not None and config.frame_start < 1:
+        raise HTTPException(status_code=400, detail="frame_start must be >= 1")
+
+    if config.max_frames is not None and config.max_frames < 1:
+        raise HTTPException(status_code=400, detail="max_frames must be >= 1")
+
+    # Update job status
+    job["status"] = "pending"
+    job["config"] = config.model_dump()
+
+    # Start background processing
+    background_tasks.add_task(run_pipeline_background, job_id, config)
+
+    return {"job_id": job_id, "status": "pending", "message": "Processing started"}
+
+
+async def run_pipeline_background(job_id: str, config: PipelineConfig):
+    """
+    Run the complete pipeline in the background.
+
+    Args:
+        job_id: Job identifier
+        config: Pipeline configuration
+    """
+    job = processing_jobs[job_id]
+    job["status"] = "running"
+    job["results"] = {}
+
+    try:
+        video_path = job["video_path"]
+        job_dir = job["job_dir"]
+
+        # Change to job directory for processing
+        original_cwd = os.getcwd()
+        os.chdir(job_dir)
+
+        try:
+            # Phase 0: Frame Extraction
+            if config.run_all_phases or "phase0" in (config.phases_to_run or []):
+                logger.info(f"Job {job_id}: Starting Phase 0 - Frame Extraction")
+                job["phase"] = "phase0"
+
+                # Use absolute path for video file (relative to original working directory)
+                abs_video_path = os.path.join(original_cwd, video_path)
+                logger.info(f"Job {job_id}: Processing video at {abs_video_path}")
+
+                frame_start = config.frame_start or 1
+                max_frames = config.max_frames
+                logger.info(f"Job {job_id}: Frame limits - start: {frame_start}, max: {max_frames}")
+
+                frame_count, (width, height), fps = extract_frames(
+                    abs_video_path, "video_frames",
+                    frame_start=frame_start,
+                    max_frames=max_frames
+                )
+                job["results"]["phase0"] = {
+                    "frame_count": frame_count,
+                    "image_size": {"width": width, "height": height},
+                    "fps": fps
+                }
+                logger.info(f"Job {job_id}: Phase 0 complete - {frame_count} frames extracted")
+
+            # Phase 1: YOLO Inference
+            if config.run_all_phases or "phase1" in (config.phases_to_run or []):
+                logger.info(f"Job {job_id}: Starting Phase 1 - YOLO Inference")
+                job["phase"] = "phase1"
+
+                model_path = os.path.join(original_cwd, config.model_path)
+                if not os.path.exists(model_path):
+                    raise FileNotFoundError(f"Model not found: {model_path}")
+
+                phase1_results = process_all_frames(
+                    frames_dir="video_frames",
+                    model_path=model_path,
+                    output_dir="raw_detections"
+                )
+                job["results"]["phase1"] = phase1_results
+                logger.info(f"Job {job_id}: Phase 1 complete - {phase1_results['total_detections']} detections")
+
+            # Phase 2: Polygon Cleanup
+            if config.run_all_phases or "phase2" in (config.phases_to_run or []):
+                logger.info(f"Job {job_id}: Starting Phase 2 - Polygon Cleanup")
+                job["phase"] = "phase2"
+
+                phase2_results = process_all_frames_cleanup(
+                    raw_detections_dir="raw_detections",
+                    output_dir="cleaned_detections"
+                )
+                job["results"]["phase2"] = phase2_results
+                logger.info(f"Job {job_id}: Phase 2 complete - {phase2_results['total_cleaned_detections']} cleaned")
+
+            # Phase 3: Keypoint Matching
+            if config.run_all_phases or "phase3" in (config.phases_to_run or []):
+                logger.info(f"Job {job_id}: Starting Phase 3 - Keypoint Matching")
+                job["phase"] = "phase3"
+
+                phase3_results = process_all_frame_pairs_keypoints(
+                    frames_dir="video_frames",
+                    output_dir="keypoint_traces"
+                )
+                job["results"]["phase3"] = phase3_results
+                logger.info(f"Job {job_id}: Phase 3 complete - {phase3_results['total_matches']} matches")
+
+            # Phase 4: Crack Tracking
+            if config.run_all_phases or "phase4" in (config.phases_to_run or []):
+                logger.info(f"Job {job_id}: Starting Phase 4 - Crack Tracking")
+                job["phase"] = "phase4"
+
+                phase4_results = track_cracks_across_frames(
+                    frames_dir="video_frames",
+                    cleaned_dir="cleaned_detections",
+                    keypoints_dir="keypoint_traces",
+                    output_dir="tracks"
+                )
+                job["results"]["phase4"] = phase4_results
+                logger.info(f"Job {job_id}: Phase 4 complete - {phase4_results['total_tracks']} tracks")
+
+            # Mark as completed
+            job["status"] = "completed"
+            job["phase"] = "complete"
+            logger.info(f"Job {job_id}: Pipeline completed successfully")
+
+        finally:
+            # Restore original working directory
+            os.chdir(original_cwd)
+
+    except Exception as e:
+        job["status"] = "failed"
+        job["error"] = str(e)
+        logger.error(f"Job {job_id}: Pipeline failed - {str(e)}")
+
+
+@app.get("/status/{job_id}", response_model=ProcessingStatus)
+async def get_processing_status(job_id: str):
+    """
+    Get processing status for a job.
+
+    Args:
+        job_id: Job identifier
+
+    Returns:
+        Processing status
+    """
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = processing_jobs[job_id]
+
+    return ProcessingStatus(
+        job_id=job_id,
+        status=job["status"],
+        phase=job.get("phase"),
+        message=job.get("message"),
+        results=job.get("results"),
+        error=job.get("error")
+    )
+
+
+@app.get("/results/{job_id}")
+async def get_results(job_id: str):
+    """
+    Get detailed results for a completed job.
+
+    Args:
+        job_id: Job identifier
+
+    Returns:
+        Detailed processing results
+    """
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = processing_jobs[job_id]
+
+    if job["status"] != "completed":
+        raise HTTPException(status_code=400, detail=f"Job not completed (status: {job['status']})")
+
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "results": job.get("results", {}),
+        "job_dir": job["job_dir"]
+    }
+
+
+@app.get("/download/{job_id}/{file_type}")
+async def download_results(job_id: str, file_type: str):
+    """
+    Download result files from a completed job.
+
+    Args:
+        job_id: Job identifier
+        file_type: Type of file to download ("raw_detections", "cleaned_detections", etc.)
+
+    Returns:
+        File download response
+    """
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = processing_jobs[job_id]
+    job_dir = job["job_dir"]
+
+    # Map file types to directories
+    file_type_map = {
+        "video_frames": "video_frames",
+        "raw_detections": "raw_detections",
+        "cleaned_detections": "cleaned_detections",
+        "keypoint_traces": "keypoint_traces",
+        "tracks": "tracks"
+    }
+
+    if file_type not in file_type_map:
+        raise HTTPException(status_code=400, detail=f"Invalid file type: {file_type}")
+
+    target_dir = os.path.join(job_dir, file_type_map[file_type])
+
+    if not os.path.exists(target_dir):
+        raise HTTPException(status_code=404, detail=f"Results not found for {file_type}")
+
+    # Create zip file of the directory
+    import zipfile
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.zip') as tmp_file:
+        zip_path = tmp_file.name
+
+    try:
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for root, dirs, files in os.walk(target_dir):
+                for file in files:
+                    file_path = os.path.join(root, file)
+                    arcname = os.path.relpath(file_path, target_dir)
+                    zipf.write(file_path, arcname)
+
+        return FileResponse(
+            zip_path,
+            media_type='application/zip',
+            filename=f"{job_id}_{file_type}.zip"
+        )
+    except Exception as e:
+        os.unlink(zip_path)
+        raise HTTPException(status_code=500, detail=f"Failed to create zip file: {str(e)}")
+
+
+@app.delete("/jobs/{job_id}")
+async def delete_job(job_id: str):
+    """
+    Delete a job and all its associated files.
+
+    Args:
+        job_id: Job identifier
+
+    Returns:
+        Deletion status
+    """
+    if job_id not in processing_jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = processing_jobs[job_id]
+    job_dir = job.get("job_dir")
+
+    # Remove job directory
+    if job_dir and os.path.exists(job_dir):
+        try:
+            shutil.rmtree(job_dir)
+        except Exception as e:
+            logger.warning(f"Failed to remove job directory {job_dir}: {e}")
+
+    # Remove from memory
+    del processing_jobs[job_id]
+
+    return {"job_id": job_id, "status": "deleted"}
+
+
+@app.get("/jobs")
+async def list_jobs():
+    """
+    List all jobs and their statuses.
+
+    Returns:
+        List of job statuses
+    """
+    jobs = []
+    for job_id, job_data in processing_jobs.items():
+        jobs.append({
+            "job_id": job_id,
+            "status": job_data["status"],
+            "phase": job_data.get("phase"),
+            "created_at": job_data.get("created_at")
+        })
+
+    return {"jobs": jobs}
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        log_level="info"
+    )

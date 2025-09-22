@@ -1,0 +1,616 @@
+1. UNDERSTAND: You want a complete, implementation-ready spec for the 4-phase pipeline: frame extraction → YOLO tiling inference → polygon cleanup/splitting/merging + filtering → multi-scale keypoint matching → per-crack tracking across frames with outputs (JSON + overlays) and strict rules (e.g., discard fully top-40% polygons, 3 pairs per 5%×5% cell, no polygon smoothing pre-clean).
+
+2. ANALYZE: Core components:
+
+* Deterministic IO layout + schemas.
+* Robust mask-based polygon cleanup with thin-bridge removal.
+* Multi-scale keypoints with density guarantees per grid cell.
+* Reliable cross-frame mapping (Lowe + cross-check + RANSAC) and homography/affine choice.
+* Crack association via mapped keypoints within polygon buffers; handle splits/merges; create persistent track IDs; allow new entries.
+
+3. REASON: Use mask domain for cleanup (open→close + connected components), rebuild polygons via contours. For matching, compute H (homography) or A (affine) via RANSAC; enforce motion sanity. To satisfy grid density, reseed features per sparse cell. Track assignment = bipartite matching by score = inlier keypoint count + overlap heuristics, with hysteresis to reduce ID-churn.
+
+4. SYNTHESIZE: Below is the full spec: directory layout, constants, data schemas, algorithms, and pseudocode function signatures. You can drop this into a codebase and implement module-by-module.
+
+5. CONCLUDE: Follow this spec exactly. Deviations will degrade stability and create duplicates.
+
+---
+
+# Project Layout (folders & naming)
+
+```
+root/
+  video_frames/                 # Phase 0 outputs
+    frame_000001.png
+    ...
+  raw_detections/               # Phase 1 outputs
+    frame_000001.json
+    frame_000001_overlay.png
+    ...
+  cleaned_detections/           # Phase 2 outputs
+    frame_000001.json
+    frame_000001_overlay.png
+    ...
+  keypoint_traces/              # Phase 3 outputs
+    pairs/
+      000001_000002.json
+      000001_000002_overlay_A.png   # frame i with (i→i+1) vectors drawn
+      000001_000002_overlay_B.png   # frame i+1 with (i→i+1) vectors drawn
+    stats/
+      coverage_000001_000002.json
+  tracks/                       # Phase 4 outputs
+    crack_000000/
+      track.json
+      frame_000001_overlay.png
+      ...
+    crack_000001/
+      ...
+```
+
+# Global Constants
+
+```python
+TILE_SIZE = 1024
+TILE_OVERLAP = 0.5               # 50%
+YOLO_CONF = 0.5
+NEAR_TOL_FRAC = 0.01             # 1% of min(H, W)
+DISCARD_TOP_FRAC = 0.40          # top 40% of image
+MIN_AREA_FRAC_LARGEST = 0.10     # 10% of largest polygon per-frame
+MORPH_KERNEL = (3, 3)            # open → close
+GRID_CELL_FRAC = 0.05            # 5% x 5% cells at 100% scale
+MIN_PAIRS_PER_CELL = 3
+SCALES = [1.0, 0.5, 0.25, 0.125, 0.0625]
+LOWE_RATIO = 0.75
+RANSAC_REPROJ_THRESH = 3.0       # pixels at target scale
+RANSAC_CONFIDENCE = 0.995
+ALLOW_GAP_FRAMES = 0             # strict pairwise chaining per your spec
+```
+
+# Coordinate System Conventions
+
+* All saved polygon coordinates are **in full-frame (100%) pixel coordinates** `(x, y)` with origin at top-left.
+* During inference tiling, convert tile-local polygons back to full-frame coordinates immediately.
+* During keypoint matching, detect at each scale, then **renormalize keypoints to 100% scale** before matching/saving.
+
+---
+
+# JSON Schemas
+
+## Phase 1 (raw\_detections/frame\_XXXXX.json)
+
+```json
+{
+  "frame_id": 1,
+  "image_size": {"width": W, "height": H},
+  "detections": [
+    {
+      "id": "det-uuid",                     // unique within frame
+      "class": "crack",
+      "score": 0.5,                         // model conf
+      "bbox": [x_min, y_min, x_max, y_max], // full-frame coords
+      "polygon": [[x0,y0], [x1,y1], ...],   // no smoothing
+      "tile": {"tx": i, "ty": j}            // tile index (optional)
+    }
+  ]
+}
+```
+
+## Phase 2 (cleaned\_detections/frame\_XXXXX.json)
+
+```json
+{
+  "frame_id": 1,
+  "image_size": {"width": W, "height": H},
+  "detections": [
+    {
+      "id": "det-uuid-clean",
+      "from_raw_ids": ["det-uuid", ...],    // provenance
+      "score": 0.0,                          // recomputed mean mask prob
+      "bbox": [x_min, y_min, x_max, y_max],
+      "polygon": [[x0,y0], ...],             // post split/merge polygon
+      "area": A
+    }
+  ],
+  "discarded": [
+    {"reason": "small_area"|"top_40"|"empty_after_morph", "raw_id": "..."}
+  ]
+}
+```
+
+## Phase 3 (keypoint\_traces/pairs/000001\_000002.json)
+
+```json
+{
+  "pair": [1, 2],
+  "image_size": {"width": W, "height": H},
+  "scales": [1.0, 0.5, 0.25, 0.125, 0.0625],
+  "matches": [
+    {
+      "scale": 0.5,
+      "kp_A": {"x": xA100, "y": yA100},     // renormalized to 100%
+      "kp_B": {"x": xB100, "y": yB100},
+      "quality": {"dist": d, "inlier": true}
+    }
+  ],
+  "model": {
+    "type": "HOMOGRAPHY"|"AFFINE",
+    "matrix": [[a,b,c],[d,e,f],[g,h,1]],
+    "inliers": N_inliers,
+    "total": N_total
+  },
+  "grid_coverage": {
+    "cell_size_px": [ceil(0.05*W), ceil(0.05*H)],
+    "cells": [{"i": ci, "j": cj, "pairs": k}, ...],
+    "ok": true
+  }
+}
+```
+
+## Phase 4 (tracks/crack\_XXXXXX/track.json)
+
+```json
+{
+  "crack_id": 0,
+  "frames": [
+    {
+      "frame_id": 1,
+      "polygons": [ [[x0,y0], ...], ... ],
+      "bbox": [x_min, y_min, x_max, y_max],
+      "score": s_mean,
+      "area": A_sum
+    }
+  ],
+  "provenance": {
+    "created_from_frames": [1,2,...],
+    "matched_via": "keypoints+buffer"
+  }
+}
+```
+
+---
+
+# Phase 0 — Video → Frames
+
+**Algorithm**
+
+* Read video metadata (FPS, size).
+* Extract every frame (or stride if you choose).
+* Save as PNG to `video_frames/frame_%06d.png`.
+
+**Pseudo**
+
+```python
+def extract_frames(video_path, out_dir):
+    cap = cv2.VideoCapture(video_path)
+    i = 1
+    while True:
+        ok, frame = cap.read()
+        if not ok: break
+        cv2.imwrite(f"{out_dir}/frame_{i:06d}.png", frame)
+        i += 1
+    cap.release()
+```
+
+---
+
+# Phase 1 — Tiled YOLOv8-seg Inference (no smoothing)
+
+**Tiling**
+
+* Compute tile stride = `TILE_SIZE * (1 - TILE_OVERLAP)`.
+* For each tile, run YOLOv8s-seg at minimum size matching tile.
+* Convert predicted polygons to **full-frame** coords: add tile offsets.
+* Keep detections with `score ≥ YOLO_CONF`.
+* Save JSON and overlay.
+
+**Polygon Storage**
+
+* Store raw polygon vertices exactly as returned (no approx/smoothing).
+
+**Pseudo (core)**
+
+```python
+def run_yolo_tiled(img, model):
+    H, W = img.shape[:2]
+    stride = int(TILE_SIZE * (1 - TILE_OVERLAP))
+    detections = []
+    id_counter = 0
+    for y0 in range(0, max(1, H - TILE_SIZE + 1), stride):
+        for x0 in range(0, max(1, W - TILE_SIZE + 1), stride):
+            tile = img[y0:y0+TILE_SIZE, x0:x0+TILE_SIZE]
+            preds = model(tile)  # assume .masks, .boxes, .probs
+            for p in parse_polys(preds, conf=YOLO_CONF):
+                poly = [(x+x0, y+y0) for (x,y) in p.points]
+                detections.append({
+                    "id": f"raw-{id_counter}",
+                    "class": "crack",
+                    "score": p.score,
+                    "bbox": bbox_of(poly),
+                    "polygon": poly,
+                    "tile": {"tx": x0, "ty": y0}
+                })
+                id_counter += 1
+    return detections
+```
+
+---
+
+# Phase 2 — Cleanup (split thin bridges, remove smalls, merge touchers, discard top-40%)
+
+**Key Principle**: Operate in **mask space**, not polygon space, to split correctly.
+
+**Steps**
+
+1. For each raw polygon, rasterize to a binary mask `M_raw`.
+2. **Thin-bridge removal**:
+
+   * `M1 = morph_open(M_raw, kernel=3x3)` then `M2 = morph_close(M1, kernel=3x3)`.
+   * Optionally: cut narrow necks using morphological **opening by reconstruction** or a **distance transform cut**:
+
+     * Compute `DT = cv2.distanceTransform(M_raw, L2, 5)`.
+     * Threshold necks where `DT < t_neck` (e.g., 1–2 px at 100% scale) and remove; then connected components.
+   * Use `cv2.connectedComponents(M2)` → labels `L`. For each label, create component mask `Ck`.
+3. Rebuild polygons: `contours = cv2.findContours(Ck, RETR_EXTERNAL, CHAIN_APPROX_NONE)`; select largest contour per `Ck`; convert to polygon; compute area `Ak`.
+4. Remove any component with area `< 10%` of **largest component area in the frame** (after splitting). Do this **after** aggregating all components of the frame to know the max.
+5. Merge touching/overlapping components:
+
+   * Convert polygons to Shapely `Polygon`; union via connected-components on **touch/overlap** graph:
+
+     * Edge between A,B if `polyA.buffer(0).touches(polyB.buffer(0)) or polyA.intersects(polyB) or polyA.buffer(1).intersects(polyB)` (buffer(1) to catch pixel adjacency).
+     * Merge cluster: `unary_union([polys in component])`; take exterior polygon(s); keep largest exterior if multiple shells are artifacts.
+6. Discard polygons **fully contained in top 40%** of image:
+
+   * If `max_y(poly) ≤ 0.40 * H`, drop. (“Fully contained” = all vertices’ y < threshold).
+7. Recompute confidence:
+
+   * From original per-pixel probs (if available from model masks). If not, approximate by averaging scores of source raw polys weighted by overlap area.
+   * Preferred: When rasterizing, keep float mask `P(x,y)` = pixel probability; new polygon score = mean of `P` over polygon mask.
+
+**Pseudo (per-frame)**
+
+```python
+def clean_frame_polys(img_size, raw_dets):
+    H, W = img_size
+    masks = []  # (mask_uint8, from_raw_ids)
+    for det in raw_dets:
+        M = rasterize_polygon(det["polygon"], (H,W))         # uint8 {0,1}
+        M2 = thin_bridge_clean(M)                            # open->close (+neck cuts optional)
+        for label, Ck in connected_components(M2):
+            masks.append((Ck, [det["id"]]))
+
+    comps = [mask_to_poly_area(Ck) for Ck,_ in masks]        # [(poly, area), ...]
+    Amax = max((a for _,a in comps), default=0)
+    kept = []
+    for (Ck, origins), (poly, area) in zip(masks, comps):
+        if Amax == 0 or area < MIN_AREA_FRAC_LARGEST * Amax:
+            continue
+        kept.append((poly, area, origins))
+
+    merged = merge_touching_polygons([p for p,_,_ in kept])  # list of shapely Polygons
+
+    final = []
+    for poly in merged:
+        if fully_within_top_fraction(poly, H, DISCARD_TOP_FRAC):
+            continue
+        bbox = bbox_of_poly(poly)
+        score = recompute_score_from_probs(poly)             # fallback to avg source scores
+        final.append({"id": new_uuid(), "from_raw_ids": collect_origins(poly, kept),
+                      "polygon": list(poly.exterior.coords), "bbox": bbox,
+                      "area": poly.area, "score": float(score)})
+    return final
+```
+
+**Overlay**: draw polygons (no smoothing), random distinct colors, label `score`.
+
+---
+
+# Phase 3 — Multi-Scale Keypoints & Pairwise Mapping
+
+**Detector/Descriptor**
+
+* Use SIFT (best) or AKAZE. If license worries, ORB works; if ORB, use Hamming + BFMatcher.
+* Detect per scale in `SCALES`. For each scale `s`:
+
+  * `im_s = resize(img, fx=s, fy=s)`.
+  * Detect `kp_s, des_s`.
+  * Renormalize keypoint locations to 100%: `(x100, y100) = (x_s / s, y_s / s)`.
+  * Cap total features per frame per scale (e.g., 4000 at 1.0, 3000 at 0.5, 2000 at 0.25, 1000 at 0.125, 500 at 0.0625).
+
+**Matching (frame i → i+1)**
+
+* For each scale independently: match descriptors with Lowe ratio (0.75) **and** cross-check (mutual best).
+* Pool all scales’ matches together in 100% coords.
+* **RANSAC**:
+
+  * Prefer **homography** `H` via `cv2.findHomography(ptsA, ptsB, RANSAC, RANSAC_REPROJ_THRESH, confidence=RANSAC_CONFIDENCE)`.
+  * If scene appears near-rigid with small parallax, **affine** `cv2.estimateAffinePartial2D` is acceptable. Choose by AIC/BIC on residuals; default to homography.
+* Keep only **inlier** matches from RANSAC.
+
+**Grid Coverage Enforcement**
+
+* Grid size: `gw = ceil(0.05*W)`, `gh = ceil(0.05*H)`.
+* For each inlier pair `(pA→pB)`, find cell index `(i = xA//gw, j = yA//gh)`; count pairs.
+* If any cell has `< MIN_PAIRS_PER_CELL`, **reseed**:
+
+  * In that cell in frame A, run `cv2.goodFeaturesToTrack` for additional corners (e.g., 50), describe with SIFT/ORB, match to frame B (limit search to neighborhood predicted by current `H` ± margin), refit RANSAC with augmented pairs.
+* If still insufficient, mark `ok=false` in `grid_coverage` but keep best achievable matches; log.
+
+**Overlays**
+
+* On frame A: draw green circles at `pA`, orange circles at `pB`, orange line `pA→pB`.
+* On frame B: same (draw corresponding).
+
+**Pseudo**
+
+```python
+def findKeypointPairsBetweenFrames(imgA, imgB):
+    featsA = detect_multiscale(imgA)
+    featsB = detect_multiscale(imgB)
+    raw_matches = match_all_scales(featsA, featsB)   # Lowe + cross-check
+    H, inliers = ransac_model(raw_matches)           # choose HOMOGRAPHY by default
+    inlier_pairs = [raw_matches[k] for k in inliers]
+    coverage = enforce_grid_density(imgA.shape, inlier_pairs, imgB, H)
+    save_pair_json_and_overlays(...)
+    return {"H": H, "pairs": inlier_pairs, "coverage": coverage}
+```
+
+---
+
+# Phase 4 — Track Cracks Across Frames
+
+**Data structure**
+
+```python
+# crack_id -> { frame_id -> [Polygon, ...] }
+tracks: Dict[int, Dict[int, List[Polygon]]]
+next_crack_id = 0
+```
+
+**Initialization (frame 1)**
+
+* Load cleaned detections for frame 1 → polygons `P1 = {p1,...}`.
+* For each `p` in `P1`: assign crack\_id = `next_crack_id++`; `tracks[crack_id][1] = [p]`.
+
+**Matching rule (frame i → i+1)**
+
+* Load `Pi = polygons(frame i)`, `Pi1 = polygons(frame i+1)`.
+* Load keypoint mapping for pair `(i,i+1)` → inlier pairs & `H`.
+* For each polygon `p ∈ Pi`:
+
+  * Collect keypoints in frame i **inside or near** `p`: use buffer with radius `r = NEAR_TOL_FRAC * min(H, W)`.
+
+    * `near(p) = p.buffer(r)` (Shapely).
+  * Map those keypoints to frame i+1:
+
+    * If using `H`, homogeneous transform; else affine. Result = `{q}`.
+  * For each polygon `q ∈ Pi1`, compute:
+
+    * `count_in = number of mapped keypoints landing in or near q` (use `q.buffer(r)`).
+    * Optionally compute overlap score via `area( (p warped by H) ∩ q.buffer(r) )`.
+  * Build bipartite graph between `p` and candidate `q` with edge weight:
+
+    ```
+    w(p,q) = α * count_in + β * IoU( warp(p, H), q )
+    ```
+
+    Use α=1, β=10 as a starting point (IoU dominates when geometry is good).
+* Solve maximum weight matching (Hungarian or greedy since degree is small).
+* Assign matches; handle one-to-many and many-to-one:
+
+  * If `p` splits into {q1,q2,...} (multiple q matched with significant weight), **attach all** to the same crack id as `p` for frame `i+1` (because you want one-to-many allowed).
+  * If multiple `p` map strongly to same `q`, **prefer the crack with the highest `w(p,q)`**; the others either:
+
+    * attach as **fragments** under their own crack IDs only if they have no other good target, or
+    * if they belong to the **same previous crack** (from earlier merges), attach them to that crack (to reduce ID churn).
+* New polygons in frame `i+1` not claimed by any `p` become **new cracks**: allocate new crack IDs and insert.
+
+**Near threshold**
+
+* “Inside or near” uses `buffer(r)` with `r = 1% * min(H,W)`.
+
+**Persistence**
+
+* Because you specified strict pairwise evaluation (1→2, 2→3, ...), we do not allow gaps. If you later want to allow gaps, carry forward unmatched cracks for up to `ALLOW_GAP_FRAMES > 0`.
+
+**Saving**
+
+* For every crack\_id, append `frame_id` and list of polygons to `tracks[crack_id]`.
+* After finishing all frames, compute per-frame `bbox` (enclosing all polygons for that crack at that frame), `area` (sum), and `score` (mean of polygon scores weighted by area). Write `track.json`.
+* Draw overlays for each frame in that crack folder.
+
+**Pseudo (core loop)**
+
+```python
+def track_cracks(frames, cleaned_dir, kp_dir, out_dir):
+    tracks = {}
+    crack_owner = {}  # polygon uid at frame -> crack_id
+
+    # init from frame 1
+    P = load_cleaned_polys(frames[0])
+    for p in P:
+        cid = new_crack_id()
+        tracks[cid] = {frames[0]: [p]}
+        crack_owner[(frames[0], p["id"])] = cid
+
+    # iterate pairs
+    for a, b in zip(frames, frames[1:]):
+        Pa = load_cleaned_polys(a)
+        Pb = load_cleaned_polys(b)
+        kp = load_pair_kp(a, b)  # contains H and inlier keypoints
+
+        # Build candidate edges
+        edges = []  # (cid, qb_id, weight)
+        for pa in Pa:
+            cid = crack_owner[(a, pa["id"])]
+            Akeys = keypoints_inside_or_near(kp, frame='A', poly=pa["polygon"], r=NEAR_TOL_FRAC)
+            mapped = map_points(Akeys, kp["H"])  # A->B
+            for qb in Pb:
+                count_in = count_points_in_or_near(mapped, qb["polygon"], r=NEAR_TOL_FRAC)
+                if count_in == 0: continue
+                iou = iou_polys(warp_polygon(pa["polygon"], kp["H"]), qb["polygon"])
+                w = 1.0*count_in + 10.0*iou
+                edges.append((cid, qb["id"], w))
+
+        # Resolve assignments
+        assigned_q = set()
+        for cid, qb_id, w in sorted(edges, key=lambda e: -e[2]):
+            if qb_id in assigned_q:
+                # allow one-to-many only from one previous crack; ensure consistent owner
+                if crack_id_of_q(qb_id) not in (None, cid): 
+                    continue
+            # attach qb to cid
+            tracks[cid].setdefault(b, []).append(id_to_poly(Pb, qb_id))
+            assigned_q.add(qb_id)
+            set_crack_owner((b, qb_id), cid)
+
+        # New polygons in b not assigned → new cracks
+        for qb in Pb:
+            if (b, qb["id"]) not in crack_owner:
+                cid = new_crack_id()
+                tracks[cid] = {b: [qb]}
+                crack_owner[(b, qb["id"])] = cid
+
+    save_tracks(tracks, out_dir)
+```
+
+**Overlay per crack/frame**
+
+* Draw only that crack’s polygons for that frame (filled or outline), with text `crack_id`, `area`, `score`.
+
+---
+
+# Utility Details
+
+**Rasterize polygon**
+
+```python
+def rasterize_polygon(poly, shape):
+    M = np.zeros(shape, np.uint8)
+    pts = np.array(poly, dtype=np.int32)
+    cv2.fillPoly(M, [pts], 1)
+    return M
+```
+
+**Thin-bridge cleaning**
+
+```python
+def thin_bridge_clean(M):
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, MORPH_KERNEL)
+    M1 = cv2.morphologyEx(M, cv2.MORPH_OPEN, k, iterations=1)
+    M2 = cv2.morphologyEx(M1, cv2.MORPH_CLOSE, k, iterations=1)
+    # Optional neck cut:
+    # DT = cv2.distanceTransform((M*255).astype(np.uint8), cv2.DIST_L2, 5)
+    # M2[DT < 1.5] = 0
+    return M2
+```
+
+**Connected components**
+
+```python
+def connected_components(M):
+    num, labels = cv2.connectedComponents(M, connectivity=8)
+    for lab in range(1, num):
+        yield lab, (labels == lab).astype(np.uint8)
+```
+
+**Mask → polygon + area**
+
+```python
+def mask_to_poly_area(M):
+    contours,_ = cv2.findContours(M, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours: return None, 0
+    cnt = max(contours, key=cv2.contourArea)
+    poly = [(int(x), int(y)) for [[x,y]] in cnt]
+    area = cv2.contourArea(cnt)
+    return poly, area
+```
+
+**Merge touching**
+
+* Build graph over polygons where `edge(A,B)` if `A.intersects(B) or A.buffer(1).intersects(B)`.
+* Connected components → `unary_union`.
+
+**Fully within top fraction**
+
+```python
+def fully_within_top_fraction(poly, H, frac):
+    return max(y for x,y in poly) <= frac * H
+```
+
+**Recompute score from probs**
+
+* If you saved float probability masks from YOLO (`P`), then:
+
+```python
+def recompute_score_from_probs(poly):
+    # sample P on polygon’s mask; mean
+    ...
+```
+
+* Fallback: area-weighted average of source raw scores.
+
+**Keypoints inside/near polygon**
+
+* Use Shapely `Polygon(poly).buffer(r)` and point-in-polygon.
+
+**Warp polygon by H**
+
+* Use homogeneous transform for vertices; re-close polygon; handle out-of-bounds clipping if desired.
+
+---
+
+# Determinism, Sanity Checks, and Logging
+
+* Save per-phase logs: counts (raw detections, post-clean kept, discarded reasons).
+* Record RANSAC stats: inliers, residual RMS, chosen model.
+* Record per-pair coverage grid; list cells that fail density; try reseed once; record outcome.
+* Track assignment logs per pair: edges considered, chosen matches, new crack IDs.
+
+---
+
+# Performance Notes
+
+* Batch YOLO inference per tile batch (GPU).
+* Vectorize rasterization with shapely-to-mask if large counts; otherwise `cv2.fillPoly` is fine.
+* Cap max polygons per frame to avoid O(N²) merges: spatial index (STRtree) to preselect touching candidates.
+* For keypoints, cap per scale to avoid >15k total pairs; RANSAC on \~5k inliers is fine; otherwise sample.
+
+---
+
+# Failure Modes & Fixes
+
+* Too few keypoint inliers: relax ratio (0.8) and/or switch to affine; reseed corners per sparse cells.
+* Over-merge in Phase 2: reduce buffer in touching test from 1 px to 0 px; or require `intersection area > 0`.
+* Missed split: increase neck cut aggressiveness (lower DT threshold).
+* Excess new cracks (ID churn): increase `β` on IoU, or carry track memory with predicted polygon `warp(p,H)`.
+
+---
+
+# Minimal Orchestrator
+
+```python
+def run_pipeline(video_path):
+    extract_frames(video_path, "video_frames")
+
+    model = load_yolo("yolov8s-seg-weights.pt")
+    for f in list_frames():
+        img = cv2.imread(f)
+        raw = run_yolo_tiled(img, model)
+        save_raw_json_and_overlay(f, raw, "raw_detections")
+
+    for f in list_frames():
+        img = cv2.imread(f)
+        raw = load_raw_json(f)
+        cleaned = clean_frame_polys(img.shape[:2], raw)
+        save_cleaned_json_and_overlay(f, cleaned, "cleaned_detections")
+
+    frames = list_frames_ids()
+    for a,b in zip(frames, frames[1:]):
+        imgA, imgB = read_pair(a,b)
+        result = findKeypointPairsBetweenFrames(imgA, imgB)
+        save_pair_result(a,b,result,"keypoint_traces")
+
+    track_cracks(frames, "cleaned_detections", "keypoint_traces", "tracks")
+```
+
+Implement these modules exactly. If you want me to turn any block into concrete Python with Shapely/OpenCV calls wired, say which phase; I’ll write the full code.

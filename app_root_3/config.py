@@ -94,3 +94,6 @@ REGIONAL_MIN_PATCHES = 1               # Minimum patches required for interpolat
 # Pixel overlap tracking parameters (no minimum thresholds)
 RECORD_ALL_PIXEL_OVERLAPS = True       # Record any pixel overlap (no minimum thresholds)
 POST_FILTER_STRATEGY = "all"           # Options: "all", "highest_percentage", "highest_absolute"
+
+# Dense flow quality filtering
+USE_INLIERS_ONLY_FOR_DENSE_FLOW = False  # Filter out homography outliers in dense flow processing

@@ -72,48 +72,32 @@ class CrackTracker:
 
         Args:
             pixels: Set of (x, y) pixel coordinates from frame A
-            dense_flow_data: Dense flow field data
+            dense_flow_data: Dense flow field data (numpy array format)
 
         Returns:
             Set of mapped (x, y) pixel coordinates in frame B
         """
-        if not dense_flow_data or 'flow_field' not in dense_flow_data:
+        if not dense_flow_data or 'flow_array' not in dense_flow_data:
             return set()
 
-        flow_field = dense_flow_data['flow_field']
+        flow_array = dense_flow_data['flow_array']
+        image_height = dense_flow_data['image_height']
+        image_width = dense_flow_data['image_width']
+
         mapped_pixels = set()
 
         for x, y in pixels:
-            # Find the flow vector for this pixel location
-            flow_vector = None
+            # Ensure pixel coordinates are within bounds
+            if 0 <= y < image_height and 0 <= x < image_width:
+                # Get flow vector for this pixel (flow_array is [height, width, 2])
+                dx, dy = flow_array[y, x]
 
-            # Search through flow field patches to find containing patch
-            for patch_data in flow_field:
-                patch_bounds = patch_data.get('patch_bounds', {})
-                if not patch_bounds:
-                    continue
-
-                top = patch_bounds.get('top', 0)
-                left = patch_bounds.get('left', 0)
-                bottom = patch_bounds.get('bottom', 0)
-                right = patch_bounds.get('right', 0)
-
-                if left <= x < right and top <= y < bottom:
-                    motion = patch_data.get('motion', {})
-                    if motion:
-                        dx = motion.get('dx', 0)
-                        dy = motion.get('dy', 0)
-                        flow_vector = (dx, dy)
-                        break
-
-            if flow_vector:
-                dx, dy = flow_vector
+                # Apply flow vector
                 new_x = int(x + dx)
                 new_y = int(y + dy)
 
                 # Ensure mapped pixel is within bounds
-                if 0 <= new_x < dense_flow_data.get('image_width', 1920) and \
-                   0 <= new_y < dense_flow_data.get('image_height', 1080):
+                if 0 <= new_x < image_width and 0 <= new_y < image_height:
                     mapped_pixels.add((new_x, new_y))
 
         return mapped_pixels
@@ -1309,19 +1293,21 @@ def track_cracks_across_frames(frames_dir: str = "video_frames",
         # Load dense flow data if available
         dense_flow_data = None
         if use_dense_flow:
-            # Try both naming patterns for dense flow files
-            dense_flow_file_1 = f"pair_{frame_A_id:06d}_{frame_B_id:06d}.json"
-            dense_flow_file_2 = f"{frame_A_id:06d}_{frame_B_id:06d}.json"
+            # Load dense flow numpy array
+            dense_flow_file = f"flow_{frame_A_id:06d}_{frame_B_id:06d}.npy"
+            dense_flow_path = os.path.join(dense_flow_dir, dense_flow_file)
 
-            dense_flow_path_1 = os.path.join(dense_flow_dir, dense_flow_file_1)
-            dense_flow_path_2 = os.path.join(dense_flow_dir, dense_flow_file_2)
-
-            if os.path.exists(dense_flow_path_1):
-                dense_flow_data = load_json(dense_flow_path_1)
-            elif os.path.exists(dense_flow_path_2):
-                dense_flow_data = load_json(dense_flow_path_2)
+            if os.path.exists(dense_flow_path):
+                dense_flow_array = np.load(dense_flow_path)
+                # Convert to dictionary format expected by map_pixels_via_dense_flow
+                dense_flow_data = {
+                    'flow_array': dense_flow_array,
+                    'image_height': dense_flow_array.shape[0],
+                    'image_width': dense_flow_array.shape[1]
+                }
+                logger.debug(f"Loaded dense flow: {dense_flow_file} (shape: {dense_flow_array.shape})")
             else:
-                logger.warning(f"Dense flow data not found for frames {frame_A_id}-{frame_B_id}")
+                logger.warning(f"Dense flow data not found: {dense_flow_file}")
 
         # Match polygons using pixel-based association
         stats = tracker.match_polygons_via_pixels(

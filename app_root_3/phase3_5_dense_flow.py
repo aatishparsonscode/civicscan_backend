@@ -699,7 +699,9 @@ def process_frame_pair_dense_flow(frame_a_id: int, frame_b_id: int,
     pair_data = load_json(pair_file)
 
     # Extract matches - need to reconstruct match tuples from JSON data
+    # Filter out outliers that don't agree with homography
     matches = []
+
     for match_data in pair_data.get('matches', []):
         # Create dummy keypoint objects from the stored data
         kp_a = cv2.KeyPoint(
@@ -717,6 +719,8 @@ def process_frame_pair_dense_flow(frame_a_id: int, frame_b_id: int,
         scale_filter = (match_data['scale'], match_data['filter_type'])
 
         matches.append((kp_a, kp_b, distance, scale_filter))
+
+    logger.info(f"Dense flow using all {len(matches)} keypoints")
 
     if not matches:
         logger.warning(f"No matches found for frame pair {frame_a_id}-{frame_b_id}")

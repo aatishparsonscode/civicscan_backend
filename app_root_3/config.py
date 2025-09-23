@@ -136,3 +136,21 @@ ROI_MIN_SIZE = 64
 FLOW_MIN_NZ_RATIO = 0.1          # at least 10% of sampled pixels must have non-zero flow
 FLOW_MIN_MED_FLOW_MAG = 0.1      # median |flow| per hop must be >= 0.1 px
 FLOW_MIN_CENTROID_SHIFT = 0.1    # centroid must move by >= 0.1 px per hop
+
+# Phase 5 (Second Pass): Global projection merge
+ENABLE_GLOBAL_PROJECTION_MERGE = True      # Enable/disable second-pass projection merge
+MAX_AGGREGATION_SPAN = 5                   # Frames +/- around reference to aggregate
+OCCUPANCY_DECAY_ALPHA = 0.3                # Optional temporal decay (not used for binary IoU)
+MIN_GLOBAL_IOU = 0.10                      # IoU threshold to merge based on global projection
+MIN_GLOBAL_COVERAGE = 0.30                 # Coverage threshold (min of A,B) to merge
+PROJECTION_VIZ = True                      # Save projection visuals into tracks_post_merge_2
+
+# Phase 6: Best frame selection parameters
+PHASE6_EDGE_TOL_FRAC = 0.01                # 1% of frame dimension
+PHASE6_AREA_WEIGHT = 0.3                   # Weight for normalized area
+PHASE6_CONF_WEIGHT = 0.5                   # Weight for average confidence
+PHASE6_EDGE_WEIGHT = 0.2                   # Weight for edge bonus (1 if not near edge, else 0)
+
+# Phase 7: Best-frames video
+PHASE7_SLOWDOWN_FACTOR = 10                # 10x slower (repeat frames this many times)
+PHASE7_OUTPUT_NAME = "best_highlight_slow.mp4"

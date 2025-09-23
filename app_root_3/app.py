@@ -24,6 +24,8 @@ from phase3_keypoints import process_all_frame_pairs_keypoints
 from phase3_5_dense_flow import process_all_frames_dense_flow
 from phase4_tracking import track_cracks_across_frames, CrackTracker
 from phase5_track_merging import merge_fragmented_tracks
+from phase6_best_frame import select_best_frames
+from phase7_best_video import make_best_frames_video
 from utils import create_output_directories
 import json
 import glob
@@ -271,11 +273,11 @@ class ProcessingStatus(BaseModel):
 class PipelineConfig(BaseModel):
     model_path: Optional[str] = DEFAULT_MODEL_PATH
     run_all_phases: bool = True
-    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4"]
+    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase7"]
     frame_start: Optional[int] = 1  # Frame number to start from (1-indexed)
     max_frames: Optional[int] = None  # Maximum number of frames to process
     # New: start at a specific phase and run all following phases (overrides phases_to_run)
-    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5"
+    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5","phase6","phase7"
 
 
 class VideoMetadata(BaseModel):
@@ -298,7 +300,9 @@ async def root():
             "Phase 2: Polygon Cleanup and Filtering",
             "Phase 3: Multi-scale Keypoint Matching",
             "Phase 4: Cross-frame Crack Tracking",
-            "Phase 5: Track Merging"
+            "Phase 5: Track Merging",
+            "Phase 6: Best Frame Selection",
+            "Phase 7: Best-Frames Video"
         ]
     }
 
@@ -479,7 +483,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
             # Build the phase execution plan
             phases_order = [
                 "phase0", "phase1", "phase2",
-                "phase3", "phase3_5", "phase4", "phase5"
+                "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase7"
             ]
             if config.start_phase:
                 try:
@@ -621,6 +625,48 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                         logger.warning("Job %s: No tracks loaded for post-merge overlays", job_id)
                 except Exception as e:
                     logger.warning(f"Job {job_id}: Failed to generate post-merge overlays: {e}")
+
+                # Also generate overlays for second-pass projection merges if present
+                try:
+                    if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2"):
+                        tracker_post2 = CrackTracker()
+                        loaded_count2 = tracker_post2.load_tracks_from_directory("tracks_post_merge_2")
+                        if loaded_count2 > 0:
+                            tracker_post2.generate_track_overlays(
+                                frames_dir="video_frames",
+                                output_dir="tracks_post_merge_2",
+                                cleaned_dir="cleaned_detections",
+                                dense_flow_dir=None
+                            )
+                            logger.info("Job %s: Generated projection-merge overlays in tracks_post_merge_2", job_id)
+                        else:
+                            logger.warning("Job %s: No tracks loaded for projection-merge overlays", job_id)
+                except Exception as e:
+                    logger.warning(f"Job {job_id}: Failed to generate tracks_post_merge_2 overlays: {e}")
+
+            # Phase 6: Best Frame Selection
+            if should_run("phase6"):
+                logger.info(f"Job {job_id}: Starting Phase 6 - Best Frame Selection")
+                # Prefer second-pass projection merges if present
+                tracks_dir_for_phase6 = "tracks_post_merge_2" if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2") else "tracks_post_merge"
+                phase6_results = select_best_frames(
+                    tracks_dir=tracks_dir_for_phase6,
+                    frames_dir="video_frames",
+                    output_dir="phase6_best_frames"
+                )
+                update_job_phase(job_id, "phase6", phase6_results)
+                logger.info(f"Job {job_id}: Phase 6 complete - Best frames saved to phase6_best_frames")
+
+            # Phase 7: Best-Frames Video (slow motion)
+            if should_run("phase7"):
+                logger.info(f"Job {job_id}: Starting Phase 7 - Best-Frames Video")
+                phase7_results = make_best_frames_video(
+                    phase6_dir="phase6_best_frames",
+                    frames_dir="video_frames",
+                    output_dir="phase7_best_video"
+                )
+                update_job_phase(job_id, "phase7", phase7_results)
+                logger.info(f"Job {job_id}: Phase 7 complete - Video at {phase7_results.get('video_path')}")
 
             # Mark as completed
             job["status"] = "completed"

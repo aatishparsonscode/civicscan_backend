@@ -18,7 +18,11 @@ from config import (
     REQUIRE_CHAINED_FLOW_FOR_GAP, MIN_OVERLAP_RATIO_FOR_MERGE,
     NO_RECOMPUTE_KEYPOINTS_IN_PHASE5, FLOW_PIXEL_SUBSAMPLE_FRAC,
     ROI_AREA_MULTIPLIER, ROI_MAX_AREA_FRAC, ROI_MIN_SIZE,
-    FLOW_MIN_NZ_RATIO, FLOW_MIN_MED_FLOW_MAG, FLOW_MIN_CENTROID_SHIFT
+    FLOW_MIN_NZ_RATIO, FLOW_MIN_MED_FLOW_MAG, FLOW_MIN_CENTROID_SHIFT,
+    # Second pass projection-based merging
+    ENABLE_GLOBAL_PROJECTION_MERGE, MAX_AGGREGATION_SPAN,
+    OCCUPANCY_DECAY_ALPHA, MIN_GLOBAL_IOU, MIN_GLOBAL_COVERAGE,
+    PROJECTION_VIZ
 )
 from schemas import load_json, save_json, CrackTrack
 from phase4_tracking import CrackTracker
@@ -48,6 +52,529 @@ class TrackMerger:
             'tracks_after': 0,
             'merge_history': []
         }
+
+    # -------------------- Helpers: track/frame utilities --------------------
+    def _list_track_frame_ids(self, track_data: Dict) -> List[int]:
+        if isinstance(track_data.get('frames'), list):
+            return sorted([int(f['frame_id']) for f in track_data['frames']])
+        else:
+            return sorted([int(fid) for fid in track_data.get('frames', {}).keys()])
+
+    def _compute_reference_frame(self, frames_a: List[int], frames_b: List[int]) -> int:
+        set_a, set_b = set(frames_a), set(frames_b)
+        inter = sorted(set_a.intersection(set_b))
+        if inter:
+            # median of intersection
+            idx = len(inter) // 2
+            return inter[idx]
+        # else median of union
+        union_sorted = sorted(set_a.union(set_b))
+        idx = len(union_sorted) // 2
+        return union_sorted[idx]
+
+    def _rasterize_track_frame_pixels(self, track_data: Dict, frame_id: int, image_shape: Tuple[int, int]) -> Set[Tuple[int, int]]:
+        pixels = set()
+        polygons = self._get_frame_polygons(track_data, frame_id)
+        for poly_data in polygons:
+            poly_mask = rasterize_polygon(poly_data['polygon'], image_shape)
+            ys, xs = np.where(poly_mask > 0)
+            if len(xs) == 0:
+                continue
+            pts = {(int(x), int(y)) for x, y in zip(xs, ys)}
+            pixels.update(pts)
+        return pixels
+
+    def _subsample_pixels(self, pixels: Set[Tuple[int, int]], image_shape: Tuple[int, int]) -> Set[Tuple[int, int]]:
+        if not pixels:
+            return set()
+        max_samples = int(image_shape[0] * image_shape[1] * FLOW_PIXEL_SUBSAMPLE_FRAC)
+        if max_samples > 0 and len(pixels) > max_samples:
+            pixels_list = list(pixels)
+            step = max(1, len(pixels_list) // max_samples)
+            return set(pixels_list[::step])
+        return pixels
+
+    def _generate_flow_for_hop(self, src_f: int, dst_f: int, frames_dir: str,
+                                current_pixels: Set[Tuple[int, int]]) -> Tuple[Optional[Dict], int]:
+        """Return (dense_flow_data, keypoint_count). Applies direction sanity guard."""
+        dense_flow_data = None
+        keypoint_matches = None
+
+        # Prefer precomputed
+        if self.dense_flow_dir:
+            dense_flow_data = self.tracker.load_dense_flow_cached(src_f, dst_f, self.dense_flow_dir)
+            if dense_flow_data is not None:
+                logger.debug(f"[Phase5][FLOW][CACHE] Using precomputed flow {src_f}→{dst_f}")
+
+        # Else use cached keypoints (possibly on-demand recompute if policy allows)
+        if dense_flow_data is None:
+            keypoint_matches = self.generate_keypoints_on_demand(src_f, dst_f, frames_dir)
+            if not keypoint_matches:
+                return None, 0
+            dense_flow_data = self.generate_dense_flow_on_demand(src_f, dst_f, frames_dir, keypoint_matches)
+            if not dense_flow_data:
+                return None, len(keypoint_matches or [])
+
+        # Direction sanity: compare median kp motion vs median flow
+        try:
+            # only if we have keypoints (load if needed)
+            if keypoint_matches is None:
+                keypoint_matches = self.generate_keypoints_on_demand(src_f, dst_f, frames_dir)
+
+            kp_dx = kp_dy = None
+            if keypoint_matches:
+                dxs = [m[1][0] - m[0][0] for m in keypoint_matches]
+                dys = [m[1][1] - m[0][1] for m in keypoint_matches]
+                if dxs and dys:
+                    kp_dx = float(np.median(np.array(dxs)))
+                    kp_dy = float(np.median(np.array(dys)))
+
+            flow_arr = dense_flow_data.get('flow_array', None)
+            flow_dx = flow_dy = None
+            if flow_arr is not None and flow_arr.size > 0:
+                nz_mask = np.any(flow_arr != 0, axis=2)
+                if np.any(nz_mask):
+                    flow_dx = float(np.median(flow_arr[nz_mask, 0]))
+                    flow_dy = float(np.median(flow_arr[nz_mask, 1]))
+
+            if (kp_dx is not None and kp_dy is not None and flow_dx is not None and flow_dy is not None):
+                dot = kp_dx * flow_dx + kp_dy * flow_dy
+                kp_mag = (kp_dx ** 2 + kp_dy ** 2) ** 0.5
+                flow_mag = (flow_dx ** 2 + flow_dy ** 2) ** 0.5
+                if kp_mag > 1e-3 and flow_mag > 1e-3 and dot < 0:
+                    flow_adj = flow_arr.copy()
+                    flow_adj *= -1.0
+                    dense_flow_data = {**dense_flow_data, 'flow_array': flow_adj}
+                    logger.info(f"[Phase5][FLOW][GUARD] Inverted flow for {src_f}→{dst_f} (kp_med=({kp_dx:.2f},{kp_dy:.2f}), flow_med=({flow_dx:.2f},{flow_dy:.2f}))")
+        except Exception as e:
+            logger.debug(f"[Phase5][FLOW][GUARD] Direction check failed {src_f}→{dst_f}: {e}")
+
+        return dense_flow_data, len(keypoint_matches or [])
+
+    def _chain_map_pixels(self, src_f: int, dst_f: int, pixels: Set[Tuple[int, int]], frames_dir: str,
+                          image_shape: Tuple[int, int]) -> Tuple[Set[Tuple[int, int]], Dict[str, Any]]:
+        """Chain map pixels across consecutive frames to reach dst_f. Returns (mapped_pixels, meta)."""
+        meta = {
+            'hops': [],
+            'failed': False,
+            'keypoints_total': 0
+        }
+        if src_f == dst_f:
+            return set(pixels), meta
+
+        step = 1 if dst_f > src_f else -1
+        current_pixels = set(pixels)
+
+        for f in range(src_f, dst_f, step):
+            hop_src, hop_dst = f, f + step
+            flow_data, kp_count = self._generate_flow_for_hop(hop_src, hop_dst, frames_dir, current_pixels)
+            if not flow_data:
+                meta['failed'] = True
+                meta['hops'].append({'src': hop_src, 'dst': hop_dst, 'status': 'no_flow'})
+                break
+
+            # Low-signal filtering measured on current pixel set
+            try:
+                arr = flow_data['flow_array']
+                if not current_pixels:
+                    meta['failed'] = True
+                    meta['hops'].append({'src': hop_src, 'dst': hop_dst, 'status': 'no_pixels'})
+                    break
+                px = np.array(list(current_pixels), dtype=np.int32)
+                xs, ys = px[:, 0], px[:, 1]
+                H, W = image_shape
+                valid = (xs >= 0) & (xs < W) & (ys >= 0) & (ys < H)
+                xs = xs[valid]
+                ys = ys[valid]
+                if len(xs) == 0:
+                    meta['failed'] = True
+                    meta['hops'].append({'src': hop_src, 'dst': hop_dst, 'status': 'no_valid'})
+                    break
+                # Build ROI around current pixels (similar to gap logic) and densify inside ROI
+                try:
+                    x_min, x_max = int(xs.min()), int(xs.max())
+                    y_min, y_max = int(ys.min()), int(ys.max())
+                    w_bbox = max(1, x_max - x_min + 1)
+                    h_bbox = max(1, y_max - y_min + 1)
+                    cx = (x_min + x_max) / 2.0
+                    cy = (y_min + y_max) / 2.0
+                    s = float(np.sqrt(max(1.0, ROI_AREA_MULTIPLIER)))
+                    w_exp = max(ROI_MIN_SIZE, int(min(W, s * w_bbox)))
+                    h_exp = max(ROI_MIN_SIZE, int(min(H, s * h_bbox)))
+                    x0 = max(0, int(cx - w_exp / 2))
+                    y0 = max(0, int(cy - h_exp / 2))
+                    x1 = min(W, x0 + w_exp)
+                    y1 = min(H, y0 + h_exp)
+                    roi_area = (x1 - x0) * (y1 - y0)
+                    if roi_area > ROI_MAX_AREA_FRAC * (W * H):
+                        x0, y0, x1, y1 = 0, 0, W, H
+                except Exception:
+                    x0 = y0 = 0
+                    x1, y1 = W, H
+
+                # Densify flow inside ROI
+                try:
+                    flow_arr = arr
+                    flow_roi = flow_arr[y0:y1, x0:x1, :].copy()
+                    valid_mask = np.any(flow_roi != 0, axis=2)
+                    flow_roi_dense = self.dense_flow_estimator.fill_flow_gaps(flow_roi, valid_mask)
+                    flow_arr_dense = flow_arr.copy()
+                    flow_arr_dense[y0:y1, x0:x1, :] = flow_roi_dense
+                    flow_data = { **flow_data, 'flow_array': flow_arr_dense }
+                except Exception:
+                    pass
+
+                # Recompute stats using densified flow
+                vecs = flow_data['flow_array'][ys, xs]
+                mags = np.sqrt(vecs[:, 0]**2 + vecs[:, 1]**2)
+                nz_ratio = float(np.mean((np.abs(vecs[:, 0]) + np.abs(vecs[:, 1])) > 0))
+                med_mag = float(np.median(mags)) if len(mags) else 0.0
+
+                # centroid shift using mapped pixels
+                mapped = self.tracker.map_pixels_via_dense_flow(set(zip(xs, ys)), flow_data)
+                if not mapped:
+                    meta['failed'] = True
+                    meta['hops'].append({'src': hop_src, 'dst': hop_dst, 'status': 'map_empty'})
+                    break
+                mp = np.array(list(mapped), dtype=np.float32)
+                c0 = (float(np.mean(xs)), float(np.mean(ys)))
+                c1 = (float(np.mean(mp[:, 0])), float(np.mean(mp[:, 1])))
+                centroid_shift = ((c1[0]-c0[0])**2 + (c1[1]-c0[1])**2) ** 0.5
+
+                meta['hops'].append({
+                    'src': hop_src, 'dst': hop_dst,
+                    'keypoints': kp_count,
+                    'nz_ratio': nz_ratio,
+                    'median_flow_mag': med_mag,
+                    'centroid_shift': centroid_shift,
+                })
+
+                # Relaxed drop rule: only drop if ALL signals are weak
+                if (nz_ratio < FLOW_MIN_NZ_RATIO and
+                    med_mag < FLOW_MIN_MED_FLOW_MAG and
+                    centroid_shift < FLOW_MIN_CENTROID_SHIFT):
+                    meta['failed'] = True
+                    meta['hops'][-1]['status'] = 'low_signal_drop'
+                    break
+
+                # Accept hop
+                current_pixels = mapped
+                meta['keypoints_total'] += kp_count
+            except Exception as e:
+                meta['failed'] = True
+                meta['hops'].append({'src': hop_src, 'dst': hop_dst, 'status': f'error:{e}'})
+                break
+
+        # If we did not complete all hops successfully to reach dst_f, drop this frame's contribution entirely.
+        if meta['failed']:
+            return set(), meta
+        return set(current_pixels), meta
+
+    # -------------------- Projection aggregation + overlap --------------------
+    def aggregate_track_to_reference(self, track_data: Dict, track_id: int, ref_frame: int,
+                                     frames_dir: str, image_shape: Tuple[int, int]) -> Dict[str, Any]:
+        frames = self._list_track_frame_ids(track_data)
+        # limit to window around ref to reduce drift
+        frames_window = [f for f in frames if abs(f - ref_frame) <= MAX_AGGREGATION_SPAN]
+        if not frames_window:
+            frames_window = frames
+
+        union_pixels = set()
+        per_frame_counts = {}
+        per_frame_pixels: Dict[int, Set[Tuple[int, int]]] = {}
+        details = []
+
+        for f in frames_window:
+            # collect pixels for all polygons in frame f
+            frame_pixels = self._rasterize_track_frame_pixels(track_data, f, image_shape)
+            if not frame_pixels:
+                continue
+            frame_pixels = self._subsample_pixels(frame_pixels, image_shape)
+
+            if f == ref_frame:
+                mapped, meta = frame_pixels, {'hops': [], 'failed': False, 'keypoints_total': 0}
+            else:
+                mapped, meta = self._chain_map_pixels(f, ref_frame, frame_pixels, frames_dir, image_shape)
+
+            if meta.get('failed'):
+                logger.info(f"[Phase5][2nd][DROP] Track {track_id} frame {f} → ref {ref_frame}: dropped (chain_failed)")
+
+            per_frame_counts[f] = len(mapped)
+            details.append({'frame': f, 'mapped_count': len(mapped), 'meta': meta})
+
+            if mapped:
+                union_pixels.update(mapped)
+                per_frame_pixels[f] = mapped
+
+        # Also record current polygons at ref if present
+        current_ref_pixels = self._rasterize_track_frame_pixels(track_data, ref_frame, image_shape)
+
+        return {
+            'track_id': track_id,
+            'ref_frame': ref_frame,
+            'pixels': union_pixels,
+            'current_ref_pixels': current_ref_pixels,
+            'contrib_frames': frames_window,
+            'per_frame_counts': per_frame_counts,
+            'per_frame_pixels': per_frame_pixels,
+            'details': details
+        }
+
+    @staticmethod
+    def _compute_iou_and_coverage(pixA: Set[Tuple[int, int]], pixB: Set[Tuple[int, int]]) -> Tuple[float, float, float]:
+        if not pixA or not pixB:
+            return 0.0, 0.0, 0.0
+        inter = len(pixA.intersection(pixB))
+        union = len(pixA.union(pixB))
+        iou = inter / union if union > 0 else 0.0
+        covA = inter / len(pixA) if len(pixA) > 0 else 0.0
+        covB = inter / len(pixB) if len(pixB) > 0 else 0.0
+        return iou, covA, covB
+
+    # -------------------- Visualizations for projection --------------------
+    def _overlay_pixels(self, base_img: np.ndarray, pixels: Set[Tuple[int, int]], color: Tuple[int, int, int], alpha: float = 0.35) -> np.ndarray:
+        if not pixels:
+            return base_img.copy()
+        overlay = base_img.copy()
+        mask = np.zeros(base_img.shape[:2], dtype=np.uint8)
+        for x, y in pixels:
+            if 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1]:
+                mask[y, x] = 255
+        color_img = np.full_like(base_img, color)
+        overlay[mask > 0] = cv2.addWeighted(overlay, 1.0 - alpha, color_img, alpha, 0)[mask > 0]
+        return overlay
+
+    def visualize_track_projection(self, track_info: Dict[str, Any], frames_dir: str, out_dir: str,
+                                   label_color: Tuple[int, int, int]) -> None:
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            ref = track_info['ref_frame']
+            frame_path = os.path.join(frames_dir, f"frame_{ref:06d}.png")
+            img = cv2.imread(frame_path)
+            if img is None:
+                return
+
+            # Overlay projected pixels
+            projected = self._overlay_pixels(img, track_info['pixels'], label_color, alpha=0.35)
+
+            # If we have current ref pixels, overlay them with brighter color (white)
+            if track_info['current_ref_pixels']:
+                projected = self._overlay_pixels(projected, track_info['current_ref_pixels'], (255, 255, 255), alpha=0.6)
+
+            # Put text info
+            txt = f"Track {track_info['track_id']} at ref {ref} | proj:{len(track_info['pixels'])} cur:{len(track_info['current_ref_pixels'])}"
+            cv2.putText(projected, txt, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            cv2.imwrite(os.path.join(out_dir, f"track_{track_info['track_id']:06d}_ref_{ref:06d}.png"), projected)
+        except Exception as e:
+            logger.debug(f"[Phase5][VIZ] Failed projection viz for track {track_info.get('track_id')}: {e}")
+
+    def visualize_combined_projection(self, ref: int, frames_dir: str, out_dir: str,
+                                      A_pixels: Set[Tuple[int, int]], B_pixels: Set[Tuple[int, int]],
+                                      A_id: int, B_id: int) -> None:
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            frame_path = os.path.join(frames_dir, f"frame_{ref:06d}.png")
+            img = cv2.imread(frame_path)
+            if img is None:
+                return
+            base = img.copy()
+            base = self._overlay_pixels(base, A_pixels, (0, 255, 0), alpha=0.35)
+            base = self._overlay_pixels(base, B_pixels, (0, 0, 255), alpha=0.35)
+            inter = A_pixels.intersection(B_pixels)
+            if inter:
+                base = self._overlay_pixels(base, inter, (0, 255, 255), alpha=0.7)
+            iou, covA, covB = self._compute_iou_and_coverage(A_pixels, B_pixels)
+            txt = f"A:{A_id} B:{B_id} ref:{ref} IoU:{iou:.3f} covA:{covA:.3f} covB:{covB:.3f}"
+            cv2.putText(base, txt, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            cv2.imwrite(os.path.join(out_dir, f"pair_{A_id:06d}_{B_id:06d}_ref_{ref:06d}.png"), base)
+        except Exception as e:
+            logger.debug(f"[Phase5][VIZ] Failed combined viz for tracks {A_id},{B_id}: {e}")
+
+    def visualize_track_projection_by_frame(self, track_info: Dict[str, Any], frames_dir: str, out_dir: str) -> None:
+        """Create overlay where each contributing frame's projected pixels are a distinct color."""
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            ref = track_info['ref_frame']
+            frame_path = os.path.join(frames_dir, f"frame_{ref:06d}.png")
+            img = cv2.imread(frame_path)
+            if img is None:
+                return
+
+            # Build a color palette for frames
+            contrib_frames = sorted(track_info.get('per_frame_pixels', {}).keys())
+            n = max(len(contrib_frames), 1)
+            def color_for_idx(i: int, total: int) -> Tuple[int, int, int]:
+                # HSV to BGR: spread hues
+                hue = int(180 * (i / max(total, 1)))
+                hsv = np.uint8([[[hue, 200, 255]]])
+                bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)[0,0,:].tolist()
+                return (int(bgr[0]), int(bgr[1]), int(bgr[2]))
+
+            overlay = img.copy()
+            # Overlay each frame's projected pixels with its color
+            for idx, f in enumerate(contrib_frames):
+                pix = track_info['per_frame_pixels'].get(f, set())
+                if not pix:
+                    continue
+                overlay = self._overlay_pixels(overlay, pix, color_for_idx(idx, n), alpha=0.4)
+
+            # Overlay current ref pixels in white for contrast
+            if track_info['current_ref_pixels']:
+                overlay = self._overlay_pixels(overlay, track_info['current_ref_pixels'], (255, 255, 255), alpha=0.7)
+
+            # Legend: list first few frames and counts
+            legend_items = []
+            for idx, f in enumerate(contrib_frames[:8]):
+                cnt = track_info['per_frame_counts'].get(f, 0)
+                legend_items.append(f"{f}:{cnt}")
+            legend = " | ".join(legend_items)
+            txt = f"Track {track_info['track_id']} @ref {ref} | frames: {len(contrib_frames)}"
+            cv2.putText(overlay, txt, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0,0,0), 3)
+            cv2.putText(overlay, txt, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255,255,255), 2)
+            if legend:
+                cv2.putText(overlay, legend, (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,0,0), 3)
+                cv2.putText(overlay, legend, (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,255), 2)
+
+            out_path = os.path.join(out_dir, f"track_{track_info['track_id']:06d}_ref_{ref:06d}_by_frame.png")
+            cv2.imwrite(out_path, overlay)
+        except Exception as e:
+            logger.debug(f"[Phase5][VIZ] Failed by-frame projection viz for track {track_info.get('track_id')}: {e}")
+
+    # -------------------- Second pass: projection-based merging --------------------
+    def merge_tracks_by_global_projection(self, source_tracks_dir: str, frames_dir: str,
+                                          output_tracks_dir2: str = "tracks_post_merge_2") -> None:
+        if not ENABLE_GLOBAL_PROJECTION_MERGE:
+            logger.info("[Phase5][2nd] Global projection merge disabled by config")
+            return
+
+        # Prepare output dir by copying source
+        try:
+            if os.path.exists(output_tracks_dir2):
+                shutil.rmtree(output_tracks_dir2)
+            shutil.copytree(source_tracks_dir, output_tracks_dir2)
+            logger.info(f"[Phase5][2nd][IO] Copied {source_tracks_dir} -> {output_tracks_dir2}")
+        except Exception as e:
+            logger.warning(f"[Phase5][2nd][IO] Failed to prepare {output_tracks_dir2}: {e}")
+            output_tracks_dir2 = source_tracks_dir
+
+        # Visualization base inside tracks_post_merge_2
+        viz_dir2 = os.path.join(output_tracks_dir2, "visualizations", "projections") if PROJECTION_VIZ else None
+        if viz_dir2:
+            os.makedirs(viz_dir2, exist_ok=True)
+
+        # Load tracks from new dir
+        tracks = self.load_existing_tracks(output_tracks_dir2)
+        if len(tracks) < 2:
+            logger.info("[Phase5][2nd] Fewer than 2 tracks; skipping projection merge")
+            return
+
+        # Get image shape from a ref frame (use frame 1 if exists)
+        # We'll defer loading per pair via ref frame path
+
+        # Build candidate pairs near in time
+        ids = sorted(tracks.keys())
+        candidates = []
+        for i, a_id in enumerate(ids):
+            for b_id in ids[i+1:]:
+                a_start, a_end = self.get_track_frame_range(tracks[a_id])
+                b_start, b_end = self.get_track_frame_range(tracks[b_id])
+                # Skip if far apart temporally
+                gap = 0
+                if a_end < b_start:
+                    gap = b_start - a_end
+                elif b_end < a_start:
+                    gap = a_start - b_end
+                else:
+                    gap = 0  # overlap
+                if gap > (MAX_MERGE_GAP_FRAMES + MAX_AGGREGATION_SPAN + 1):
+                    continue
+                candidates.append((a_id, b_id))
+
+        logger.info(f"[Phase5][2nd] Projection candidates: {len(candidates)}")
+
+        # Evaluate candidates
+        scored = []
+        for a_id, b_id in candidates:
+            frames_a = self._list_track_frame_ids(tracks[a_id])
+            frames_b = self._list_track_frame_ids(tracks[b_id])
+            ref = self._compute_reference_frame(frames_a, frames_b)
+            frame_path = os.path.join(frames_dir, f"frame_{ref:06d}.png")
+            img = cv2.imread(frame_path)
+            if img is None:
+                logger.debug(f"[Phase5][2nd][IO] Missing frame for ref: {frame_path}")
+                continue
+            image_shape = img.shape[:2]
+
+            # Aggregate both tracks to ref
+            aggA = self.aggregate_track_to_reference(tracks[a_id], a_id, ref, frames_dir, image_shape)
+            aggB = self.aggregate_track_to_reference(tracks[b_id], b_id, ref, frames_dir, image_shape)
+
+            # Detailed logs
+            logger.info(f"[Phase5][2nd][PROJ] A:{a_id}→ref:{ref} frames:{len(aggA['contrib_frames'])} proj_pixels:{len(aggA['pixels'])} cur_ref:{len(aggA['current_ref_pixels'])}")
+            logger.info(f"[Phase5][2nd][PROJ] B:{b_id}→ref:{ref} frames:{len(aggB['contrib_frames'])} proj_pixels:{len(aggB['pixels'])} cur_ref:{len(aggB['current_ref_pixels'])}")
+            logger.debug(f"[Phase5][2nd][PROJ] A per-frame counts: {aggA['per_frame_counts']}")
+            logger.debug(f"[Phase5][2nd][PROJ] B per-frame counts: {aggB['per_frame_counts']}")
+
+            iou, covA, covB = self._compute_iou_and_coverage(aggA['pixels'], aggB['pixels'])
+            should_merge = (iou >= MIN_GLOBAL_IOU) or (min(covA, covB) >= MIN_GLOBAL_COVERAGE)
+
+            scored.append({
+                'a_id': a_id, 'b_id': b_id, 'ref': ref,
+                'iou': iou, 'covA': covA, 'covB': covB,
+                'should_merge': should_merge,
+                'aggA': aggA, 'aggB': aggB
+            })
+
+            # Visuals per pair
+            if viz_dir2:
+                pair_dir = os.path.join(viz_dir2, f"track_pair_{a_id:06d}_{b_id:06d}", f"ref_{ref:06d}")
+                os.makedirs(pair_dir, exist_ok=True)
+                # Individual
+                self.visualize_track_projection(aggA, frames_dir, os.path.join(pair_dir, "A"), (0, 255, 0))
+                self.visualize_track_projection(aggB, frames_dir, os.path.join(pair_dir, "B"), (0, 0, 255))
+                # Per-frame colored overlays
+                self.visualize_track_projection_by_frame(aggA, frames_dir, os.path.join(pair_dir, "A_by_frame"))
+                self.visualize_track_projection_by_frame(aggB, frames_dir, os.path.join(pair_dir, "B_by_frame"))
+                # Combined
+                self.visualize_combined_projection(ref, frames_dir, pair_dir, aggA['pixels'], aggB['pixels'], a_id, b_id)
+
+        # Sort by strongest evidence
+        scored.sort(key=lambda s: (max(s['iou'], min(s['covA'], s['covB'])), s['iou']), reverse=True)
+
+        # Greedy merge non-conflicting
+        merged = set()
+        merges_count = 0
+        for s in scored:
+            a_id, b_id = s['a_id'], s['b_id']
+            if not s['should_merge']:
+                continue
+            if a_id in merged or b_id in merged:
+                continue
+            # Execute merge: keep lower ID as target for consistency
+            target, source = (a_id, b_id) if a_id < b_id else (b_id, a_id)
+            if target not in tracks or source not in tracks:
+                continue
+
+            # Execute and log
+            self.execute_merge(tracks, target, source, output_tracks_dir2)
+
+            if MERGE_PROVENANCE_LOGGING:
+                self.merge_statistics['merge_history'][-1].update({
+                    'merge_type': 'global_projection',
+                    'ref_frame': s['ref'],
+                    'iou': s['iou'],
+                    'coverageA': s['covA'],
+                    'coverageB': s['covB']
+                })
+
+            logger.info(f"[Phase5][2nd] ✓ MERGED tracks {target}←{source} via global projection: IoU {s['iou']:.3f} covA {s['covA']:.3f} covB {s['covB']:.3f}")
+            merged.add(target)
+            merged.add(source)
+            merges_count += 1
+
+        logger.info(f"[Phase5][2nd] Projection merges executed: {merges_count}")
+        # Update stats
+        self.merge_statistics['tracks_after'] = len(tracks)
 
     def load_existing_tracks(self, tracks_dir: str) -> Dict[int, Dict]:
         """
@@ -185,6 +712,30 @@ class TrackMerger:
                         return matches
                 except Exception as e:
                     logger.warning(f"[Phase5][PAIRS][CACHE] Failed to load cached keypoints from {pair_path}: {e}")
+
+        # Fallback: try reverse cached pair (frame_b→frame_a) and swap keypoints
+        rev_pair_candidates = [
+            os.path.join(pairs_dir, f"{frame_b_id:06d}_{frame_a_id:06d}.json"),
+            os.path.join(pairs_dir, f"pair_{frame_b_id:06d}_{frame_a_id:06d}.json"),
+        ]
+        for rev_path in rev_pair_candidates:
+            if os.path.exists(rev_path):
+                try:
+                    pair_data = load_json(rev_path)
+                    if pair_data and 'matches' in pair_data:
+                        matches = []
+                        for match in pair_data['matches']:
+                            # Swap A/B to construct forward a→b matches from reverse cache
+                            kp_a_pt = (match['kp_B']['x'], match['kp_B']['y'])
+                            kp_b_pt = (match['kp_A']['x'], match['kp_A']['y'])
+                            distance = match['quality']['dist']
+                            matches.append((kp_a_pt, kp_b_pt, distance))
+
+                        logger.info(f"[Phase5][PAIRS][CACHE][REVERSE] Using reversed cached keypoints ({os.path.basename(rev_path)}) for {frame_a_id}→{frame_b_id}")
+                        self.temp_cache[cache_key] = matches
+                        return matches
+                except Exception as e:
+                    logger.warning(f"[Phase5][PAIRS][CACHE][REVERSE] Failed to load reversed cached keypoints from {rev_path}: {e}")
 
         # If no existing pair file, optionally extract and match keypoints on-the-fly
         if NO_RECOMPUTE_KEYPOINTS_IN_PHASE5:
@@ -1519,10 +2070,19 @@ class TrackMerger:
 
             logger.info(f"[Phase5] Pass {pass_number}: executed {merges_this_pass} merges")
 
-        self.merge_statistics['tracks_after'] = len(tracks)
+        # After gap-based merging, run second pass projection-based merging
+        try:
+            self.merge_tracks_by_global_projection(output_tracks_dir, frames_dir, output_tracks_dir2="tracks_post_merge_2")
+        except Exception as e:
+            logger.warning(f"[Phase5][2nd] Projection-based merging failed: {e}")
+
+        # Reload final tracks for summary (prefer second pass output if exists)
+        final_tracks_dir = "tracks_post_merge_2" if os.path.exists("tracks_post_merge_2") else output_tracks_dir
+        final_tracks = self.load_existing_tracks(final_tracks_dir)
+        self.merge_statistics['tracks_after'] = len(final_tracks)
 
         # Generate comprehensive final summary
-        self._log_final_merge_summary(tracks, viz_dir)
+        self._log_final_merge_summary(final_tracks, viz_dir)
 
         # Clean up temporary cache
         cache_size = len(self.temp_cache)
@@ -1550,11 +2110,21 @@ class TrackMerger:
         logger.info(f"[Phase5] Track count reduction:  {reduction_count} tracks ({reduction_pct:.1f}%)")
 
         if self.merge_statistics['merge_history']:
-            gap_merges = sum(1 for m in self.merge_statistics['merge_history']
-                           if m.get('merge_type') == 'gap_based')
-            overlap_merges = sum(1 for m in self.merge_statistics['merge_history']
-                               if m.get('merge_type') == 'spatial_continuity')
-            logger.info(f"[Phase5] Merge types: {gap_merges} gap-based")
+            gap_merges = [m for m in self.merge_statistics['merge_history'] if m.get('merge_type') == 'gap_based']
+            spatial_merges = [m for m in self.merge_statistics['merge_history'] if m.get('merge_type') == 'spatial_continuity']
+            projection_merges = [m for m in self.merge_statistics['merge_history'] if m.get('merge_type') == 'global_projection']
+
+            logger.info(f"[Phase5] Merge types: {len(gap_merges)} gap-based, {len(projection_merges)} projection-based, {len(spatial_merges)} spatial-continuity")
+
+            if gap_merges:
+                pairs = ", ".join([f"{m.get('target_track')}←{m.get('source_track')}" for m in gap_merges])
+                logger.info(f"[Phase5]   GAP merges: {pairs}")
+            if projection_merges:
+                pairs = ", ".join([f"{m.get('target_track')}←{m.get('source_track')}" for m in projection_merges])
+                logger.info(f"[Phase5]   Projection merges: {pairs}")
+            if spatial_merges:
+                pairs = ", ".join([f"{m.get('target_track')}←{m.get('source_track')}" for m in spatial_merges])
+                logger.info(f"[Phase5]   Spatial-continuity merges: {pairs}")
 
         # Log final track summary
         logger.info(f"[Phase5] Final track summary:")

@@ -51,6 +51,7 @@ class CleanedDetection:
     id: str
     from_raw_ids: List[str]
     score: float = 0.0
+    class_name: str = "unknown"
     bbox: List[float] = None
     polygon: List[List[float]] = None
     area: float = 0.0
@@ -60,6 +61,7 @@ class CleanedDetection:
             "id": self.id,
             "from_raw_ids": self.from_raw_ids,
             "score": self.score,
+            "class": self.class_name,
             "bbox": self.bbox,
             "polygon": self.polygon,
             "area": self.area

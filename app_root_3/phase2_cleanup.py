@@ -133,6 +133,19 @@ def clean_frame_polygons(image_size: Tuple[int, int], raw_detections: List[Dict]
 
     logger.info(f"After frame area filtering: {len(frame_area_filtered)} polygons (min frame area: {min_frame_area_threshold:.1f})")
 
+    # Prepare shapely polygons for raw detections with class labels for class mapping
+    raw_shapely: List[Tuple[Polygon, str, str]] = []  # (polygon, class, raw_id)
+    for det in raw_detections:
+        rpoly = det.get('polygon', [])
+        if not rpoly:
+            continue
+        try:
+            sp = Polygon(rpoly).buffer(0)
+            if sp.is_valid and not sp.is_empty:
+                raw_shapely.append((sp, det.get('class', 'unknown'), det.get('id', 'raw')))
+        except Exception:
+            continue
+
     # Step 6: Apply top-fraction discard rule
     final_detections = []
     for i, shapely_poly in enumerate(frame_area_filtered):
@@ -163,11 +176,31 @@ def clean_frame_polygons(image_size: Tuple[int, int], raw_detections: List[Dict]
         # Collect source IDs (approximate for merged polygons)
         source_ids = [f"component-{i}"]  # Simplified for merged components
 
+        # Assign class by overlapping raw detection polygons (weighted by intersection area)
+        class_weights: Dict[str, float] = {}
+        try:
+            for sp, cls, rid in raw_shapely:
+                inter = shapely_poly.intersection(sp)
+                inter_area = float(inter.area) if not inter.is_empty else 0.0
+                if inter_area > 0:
+                    class_weights[cls] = class_weights.get(cls, 0.0) + inter_area
+        except Exception:
+            pass
+        if class_weights:
+            assigned_class = max(class_weights.items(), key=lambda kv: kv[1])[0]
+        else:
+            # Fallback: majority class among raw detections in this frame
+            counts: Dict[str, int] = {}
+            for _, cls, _ in raw_shapely:
+                counts[cls] = counts.get(cls, 0) + 1
+            assigned_class = max(counts, key=counts.get) if counts else 'unknown'
+
         # Create cleaned detection
         cleaned_det = CleanedDetection(
             id=generate_uuid(),
             from_raw_ids=source_ids,
             score=estimated_score,
+            class_name=assigned_class,
             bbox=bbox,
             polygon=polygon_coords,
             area=area

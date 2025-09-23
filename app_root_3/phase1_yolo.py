@@ -82,6 +82,10 @@ class YOLOCrackDetector:
                             if confidence < YOLO_CONF:
                                 continue
 
+                            # Get class name from YOLO results
+                            class_id = int(boxes.cls[i]) if boxes is not None else 0
+                            class_name = self.model.names[class_id] if class_id in self.model.names else "unknown"
+
                             # Extract mask and convert to polygon
                             mask = masks.data[i].cpu().numpy()
 
@@ -101,7 +105,7 @@ class YOLOCrackDetector:
                             # Create detection object
                             detection = RawDetection(
                                 id=f"raw-{detection_id}",
-                                class_name="crack",
+                                class_name=class_name,
                                 score=confidence,
                                 bbox=bbox_of_polygon(full_frame_polygon),
                                 polygon=full_frame_polygon,

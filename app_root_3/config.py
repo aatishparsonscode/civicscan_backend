@@ -97,3 +97,42 @@ POST_FILTER_STRATEGY = "all"           # Options: "all", "highest_percentage", "
 
 # Dense flow quality filtering
 USE_INLIERS_ONLY_FOR_DENSE_FLOW = False  # Filter out homography outliers in dense flow processing
+
+# Phase 5: Track merging parameters
+MAX_MERGE_GAP_FRAMES = 10               # Maximum frame gap for track merging
+MIN_OVERLAP_PIXELS_FOR_MERGE = 1        # Minimum pixel overlap required for merge
+ENABLE_TRACK_MERGING = True             # Enable/disable track merging
+MERGE_PROVENANCE_LOGGING = True         # Log detailed merge history
+
+# Phase 5: Overlapping track merging parameters
+ENABLE_OVERLAPPING_TRACK_MERGING = True  # Enable merging of temporally overlapping tracks
+MIN_OVERLAP_FRAMES_FOR_SPATIAL_MERGE = 2 # Minimum overlapping frames to consider spatial merging
+MIN_SPATIAL_CONTINUITY_THRESHOLD = 0.3   # Minimum spatial continuity score for overlap merge
+MAX_SPATIAL_MERGE_FRAME_SPAN = 5         # Maximum frame span to analyze for spatial continuity
+
+# Phase 5: GAP merging stricter policy
+# Require successful chained flow across intermediate frames when bridging gaps
+REQUIRE_CHAINED_FLOW_FOR_GAP = True
+# Additionally require a minimum overlap ratio relative to target pixels in B (loosened)
+MIN_OVERLAP_RATIO_FOR_MERGE = 0.001       # 0.1% of B's pixels
+
+# Phase 5: Do not recompute keypoints; only use cached pairs/flows
+NO_RECOMPUTE_KEYPOINTS_IN_PHASE5 = True
+
+# Phase 5: Pixel mapping subsampling
+# Subsample A's polygon pixels to this fraction of the total frame pixels (0.5% default)
+FLOW_PIXEL_SUBSAMPLE_FRAC = 0.005
+
+# Phase 5: ROI for densification/mapping (bbox area multiplier)
+# Expand bbox area by this factor (side scale = sqrt(factor))
+ROI_AREA_MULTIPLIER = 3.0
+# Cap ROI area as a fraction of full frame area (fallback to full frame if exceeded)
+ROI_MAX_AREA_FRAC = 0.8
+# Minimum ROI size in pixels for width/height
+ROI_MIN_SIZE = 64
+
+# Phase 5: Low-signal step filtering (to drop occluded/non-moving hops)
+# If all of these are below thresholds, treat the hop as unusable and drop the permutation
+FLOW_MIN_NZ_RATIO = 0.1          # at least 10% of sampled pixels must have non-zero flow
+FLOW_MIN_MED_FLOW_MAG = 0.1      # median |flow| per hop must be >= 0.1 px
+FLOW_MIN_CENTROID_SHIFT = 0.1    # centroid must move by >= 0.1 px per hop

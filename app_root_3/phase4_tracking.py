@@ -35,10 +35,82 @@ class CrackTracker:
         self.next_crack_id = 0
         self.crack_owner: Dict[Tuple[int, str], int] = {}  # (frame_id, polygon_id) -> crack_id
 
+        # Memory optimization: caching and reuse
+        self.dense_flow_cache: Dict[Tuple[int, int], Dict] = {}  # (frame_A, frame_B) -> flow_data
+        self.polygon_pixel_cache: Dict[str, Set[Tuple[int, int]]] = {}  # polygon_hash -> pixels
+
+    def load_dense_flow_cached(self, frame_A_id: int, frame_B_id: int,
+                              dense_flow_dir: str) -> Optional[Dict]:
+        """
+        Load dense flow data with caching to prevent redundant disk reads.
+
+        Args:
+            frame_A_id: Source frame ID
+            frame_B_id: Target frame ID
+            dense_flow_dir: Directory containing dense flow files
+
+        Returns:
+            Dense flow data dictionary or None if not found
+        """
+        cache_key = (frame_A_id, frame_B_id)
+
+        # Check cache first
+        if cache_key in self.dense_flow_cache:
+            return self.dense_flow_cache[cache_key]
+
+        # Load from disk
+        dense_flow_file = f"flow_{frame_A_id:06d}_{frame_B_id:06d}.npy"
+        dense_flow_path = os.path.join(dense_flow_dir, dense_flow_file)
+
+        if os.path.exists(dense_flow_path):
+            dense_flow_array = np.load(dense_flow_path)
+            flow_data = {
+                'flow_array': dense_flow_array,
+                'image_height': dense_flow_array.shape[0],
+                'image_width': dense_flow_array.shape[1]
+            }
+
+            # Cache for future use
+            self.dense_flow_cache[cache_key] = flow_data
+            logger.debug(f"Cached dense flow: {dense_flow_file} (shape: {dense_flow_array.shape})")
+            return flow_data
+        else:
+            # Cache the failure to avoid repeated disk checks
+            self.dense_flow_cache[cache_key] = None
+            logger.warning(f"Dense flow data not found: {dense_flow_file}")
+            return None
+
+    def cleanup_old_cache(self, current_frame_id: int, keep_window: int = 5):
+        """
+        Clean up old cached data to prevent memory accumulation.
+
+        Args:
+            current_frame_id: Current frame being processed
+            keep_window: Number of recent frames to keep in cache
+        """
+        # Remove dense flow cache entries older than keep_window
+        keys_to_remove = [
+            key for key in self.dense_flow_cache.keys()
+            if key and key[1] < current_frame_id - keep_window
+        ]
+
+        for key in keys_to_remove:
+            if key in self.dense_flow_cache:
+                del self.dense_flow_cache[key]
+
+        # Clean polygon pixel cache periodically (keep most recent polygons)
+        if len(self.polygon_pixel_cache) > 1000:  # Arbitrary limit
+            # Keep only half the cache entries
+            items = list(self.polygon_pixel_cache.items())
+            self.polygon_pixel_cache = dict(items[-500:])
+
+        if keys_to_remove:
+            logger.debug(f"Cleaned {len(keys_to_remove)} old cache entries for frame {current_frame_id}")
+
     def extract_polygon_pixels(self, polygon: List[Tuple[float, float]],
                               image_shape: Tuple[int, int]) -> Set[Tuple[int, int]]:
         """
-        Extract all pixel coordinates within a polygon.
+        Extract all pixel coordinates within a polygon using optimized bounding box approach.
 
         Args:
             polygon: List of (x, y) coordinates defining the polygon
@@ -51,24 +123,49 @@ class CrackTracker:
             return set()
 
         height, width = image_shape
+        poly_array = np.array(polygon, dtype=np.float32)
 
-        # Convert polygon to integer coordinates
-        poly_array = np.array(polygon, dtype=np.int32)
+        # Get bounding box to minimize mask size
+        min_x, min_y = np.min(poly_array, axis=0)
+        max_x, max_y = np.max(poly_array, axis=0)
 
-        # Create mask for the polygon
-        mask = np.zeros((height, width), dtype=np.uint8)
-        cv2.fillPoly(mask, [poly_array], 255)
+        # Ensure bounding box is within image bounds
+        min_x = max(0, int(np.floor(min_x)))
+        min_y = max(0, int(np.floor(min_y)))
+        max_x = min(width - 1, int(np.ceil(max_x)))
+        max_y = min(height - 1, int(np.ceil(max_y)))
+
+        # Calculate bounding box dimensions
+        bbox_width = max_x - min_x + 1
+        bbox_height = max_y - min_y + 1
+
+        if bbox_width <= 0 or bbox_height <= 0:
+            return set()
+
+        # Create small mask only for bounding box (massive memory savings)
+        bbox_mask = np.zeros((bbox_height, bbox_width), dtype=np.uint8)
+
+        # Adjust polygon coordinates to bounding box space
+        adjusted_poly = poly_array - [min_x, min_y]
+        adjusted_poly_int = adjusted_poly.astype(np.int32)
+
+        # Fill polygon in small mask
+        cv2.fillPoly(bbox_mask, [adjusted_poly_int], 255)
 
         # Get pixel coordinates where mask is non-zero
-        y_coords, x_coords = np.where(mask > 0)
-        pixels = set(zip(x_coords, y_coords))
+        y_coords, x_coords = np.where(bbox_mask > 0)
+
+        # Convert back to global image coordinates
+        global_x_coords = x_coords + min_x
+        global_y_coords = y_coords + min_y
+        pixels = set(zip(global_x_coords, global_y_coords))
 
         return pixels
 
     def map_pixels_via_dense_flow(self, pixels: Set[Tuple[int, int]],
                                  dense_flow_data: Dict) -> Set[Tuple[int, int]]:
         """
-        Map pixels from frame A to frame B using dense flow data.
+        Map pixels from frame A to frame B using dense flow data (vectorized).
 
         Args:
             pixels: Set of (x, y) pixel coordinates from frame A
@@ -84,29 +181,53 @@ class CrackTracker:
         image_height = dense_flow_data['image_height']
         image_width = dense_flow_data['image_width']
 
-        mapped_pixels = set()
+        if not pixels:
+            return set()
 
-        for x, y in pixels:
-            # Ensure pixel coordinates are within bounds
-            if 0 <= y < image_height and 0 <= x < image_width:
-                # Get flow vector for this pixel (flow_array is [height, width, 2])
-                dx, dy = flow_array[y, x]
+        # Convert pixel coordinates to numpy arrays for vectorized operations
+        pixel_coords = np.array(list(pixels), dtype=np.int32)
+        x_coords = pixel_coords[:, 0]
+        y_coords = pixel_coords[:, 1]
 
-                # Apply flow vector
-                new_x = int(x + dx)
-                new_y = int(y + dy)
+        # Vectorized bounds checking for input coordinates
+        valid_input_mask = (
+            (x_coords >= 0) & (x_coords < image_width) &
+            (y_coords >= 0) & (y_coords < image_height)
+        )
 
-                # Ensure mapped pixel is within bounds
-                if 0 <= new_x < image_width and 0 <= new_y < image_height:
-                    mapped_pixels.add((new_x, new_y))
+        if not np.any(valid_input_mask):
+            return set()
 
+        # Filter to valid coordinates
+        valid_x = x_coords[valid_input_mask]
+        valid_y = y_coords[valid_input_mask]
+
+        # Vectorized flow vector lookup
+        flow_vectors = flow_array[valid_y, valid_x]  # Shape: (N, 2)
+
+        # Vectorized flow application
+        new_x = valid_x + flow_vectors[:, 0].astype(np.int32)
+        new_y = valid_y + flow_vectors[:, 1].astype(np.int32)
+
+        # Vectorized bounds checking for output coordinates
+        valid_output_mask = (
+            (new_x >= 0) & (new_x < image_width) &
+            (new_y >= 0) & (new_y < image_height)
+        )
+
+        # Filter to valid mapped coordinates
+        final_x = new_x[valid_output_mask]
+        final_y = new_y[valid_output_mask]
+
+        # Convert back to set format
+        mapped_pixels = set(zip(final_x, final_y))
         return mapped_pixels
 
     def compute_pixel_overlap(self, pixels_A: Set[Tuple[int, int]],
                              pixels_B: Set[Tuple[int, int]],
                              image_shape: Tuple[int, int]) -> Tuple[float, float]:
         """
-        Compute pixel overlap between two sets of pixels.
+        Compute pixel overlap between two sets of pixels using optimized operations.
 
         Args:
             pixels_A: Pixels from polygon A (or mapped from A)
@@ -119,9 +240,13 @@ class CrackTracker:
         if not pixels_A or not pixels_B:
             return 0.0, 0.0
 
-        # Count overlapping pixels
-        overlap_pixels = pixels_A.intersection(pixels_B)
-        overlap_count = len(overlap_pixels)
+        # For small pixel sets, use fast set intersection
+        if len(pixels_A) < 1000 and len(pixels_B) < 1000:
+            overlap_pixels = pixels_A.intersection(pixels_B)
+            overlap_count = len(overlap_pixels)
+        else:
+            # For large pixel sets, use NumPy boolean arrays for better performance
+            overlap_count = self._compute_overlap_vectorized(pixels_A, pixels_B, image_shape)
 
         # Calculate percentage of A pixels that overlap with B
         pixels_A_count = len(pixels_A)
@@ -133,6 +258,37 @@ class CrackTracker:
         percentage_of_frame = (overlap_count / total_frame_pixels) * 100.0 if total_frame_pixels > 0 else 0.0
 
         return percentage_of_A, percentage_of_frame
+
+    def _compute_overlap_vectorized(self, pixels_A: Set[Tuple[int, int]],
+                                   pixels_B: Set[Tuple[int, int]],
+                                   image_shape: Tuple[int, int]) -> int:
+        """
+        Compute pixel overlap using efficient array operations without full-size masks.
+
+        Args:
+            pixels_A: First set of pixels
+            pixels_B: Second set of pixels
+            image_shape: (height, width) of the image
+
+        Returns:
+            Number of overlapping pixels
+        """
+        # Convert to sorted numpy arrays for efficient intersection
+        # Use int64 to safely encode (x,y) coordinates as single integers
+        _, width = image_shape
+
+        # Encode (x,y) as single integers: y * width + x
+        coords_A = np.array([y * width + x for x, y in pixels_A], dtype=np.int64)
+        coords_B = np.array([y * width + x for x, y in pixels_B], dtype=np.int64)
+
+        # Sort arrays for efficient intersection
+        coords_A_sorted = np.sort(coords_A)
+        coords_B_sorted = np.sort(coords_B)
+
+        # Find intersection using NumPy's intersect1d (much faster than Python sets for large arrays)
+        intersection = np.intersect1d(coords_A_sorted, coords_B_sorted, assume_unique=True)
+
+        return len(intersection)
 
     def initialize_from_frame(self, frame_id: int, polygons: List[Dict]):
         """
@@ -1078,6 +1234,66 @@ class CrackTracker:
 
         logger.info(f"Exported {len(self.tracks)} tracks to {output_dir}")
 
+    def load_tracks_from_directory(self, tracks_dir: str) -> int:
+        """
+        Load track JSONs from a directory into the in-memory tracker structure.
+
+        Args:
+            tracks_dir: Directory containing per-track subfolders with track.json
+
+        Returns:
+            Number of tracks loaded
+        """
+        self.tracks = {}
+
+        if not os.path.exists(tracks_dir):
+            logger.warning(f"Tracks directory not found: {tracks_dir}")
+            return 0
+
+        loaded = 0
+        for entry in os.listdir(tracks_dir):
+            if not entry.startswith("crack_"):
+                continue
+
+            try:
+                crack_id = int(entry.split("_")[1])
+            except Exception:
+                continue
+
+            track_json = os.path.join(tracks_dir, entry, "track.json")
+            if not os.path.exists(track_json):
+                continue
+
+            try:
+                data = load_json(track_json)
+            except Exception as e:
+                logger.warning(f"Failed to load {track_json}: {e}")
+                continue
+
+            frames = data.get("frames", [])
+            # Normalize structure to: self.tracks[crack_id][frame_id] = [ { 'polygon': [...] }, ... ]
+            frame_map: Dict[int, List[Dict]] = {}
+
+            if isinstance(frames, list):
+                for frame_obj in frames:
+                    fid = int(frame_obj.get("frame_id"))
+                    polys = frame_obj.get("polygons", [])
+                    frame_map[fid] = [{ 'polygon': p } for p in polys]
+            elif isinstance(frames, dict):
+                for fid_str, polys in frames.items():
+                    try:
+                        fid = int(fid_str)
+                    except Exception:
+                        continue
+                    frame_map[fid] = [{ 'polygon': p } for p in polys]
+
+            if frame_map:
+                self.tracks[crack_id] = frame_map
+                loaded += 1
+
+        logger.info(f"Loaded {loaded} tracks from {tracks_dir}")
+        return loaded
+
     def generate_track_overlays(self, frames_dir: str = "video_frames",
                                output_dir: str = "tracks",
                                cleaned_dir: str = "cleaned_detections",
@@ -1290,24 +1506,10 @@ def track_cracks_across_frames(frames_dir: str = "video_frames",
         polygons_A = frame_A_data['detections']
         polygons_B = frame_B_data['detections']
 
-        # Load dense flow data if available
+        # Load dense flow data if available (with caching)
         dense_flow_data = None
         if use_dense_flow:
-            # Load dense flow numpy array
-            dense_flow_file = f"flow_{frame_A_id:06d}_{frame_B_id:06d}.npy"
-            dense_flow_path = os.path.join(dense_flow_dir, dense_flow_file)
-
-            if os.path.exists(dense_flow_path):
-                dense_flow_array = np.load(dense_flow_path)
-                # Convert to dictionary format expected by map_pixels_via_dense_flow
-                dense_flow_data = {
-                    'flow_array': dense_flow_array,
-                    'image_height': dense_flow_array.shape[0],
-                    'image_width': dense_flow_array.shape[1]
-                }
-                logger.debug(f"Loaded dense flow: {dense_flow_file} (shape: {dense_flow_array.shape})")
-            else:
-                logger.warning(f"Dense flow data not found: {dense_flow_file}")
+            dense_flow_data = tracker.load_dense_flow_cached(frame_A_id, frame_B_id, dense_flow_dir)
 
         # Match polygons using pixel-based association
         stats = tracker.match_polygons_via_pixels(
@@ -1318,8 +1520,10 @@ def track_cracks_across_frames(frames_dir: str = "video_frames",
         total_assignments += stats['assignments']
         total_new_tracks += stats['new_tracks']
 
+        # Periodic memory cleanup to prevent accumulation
         if (i + 1) % 10 == 0:
             logger.info(f"Processed {i+1}/{len(frame_ids)-1} frame pairs")
+            tracker.cleanup_old_cache(frame_B_id)
 
     # Export tracks
     tracker.export_tracks(output_dir)

@@ -22,8 +22,11 @@ from phase1_yolo import process_all_frames
 from phase2_cleanup import process_all_frames_cleanup
 from phase3_keypoints import process_all_frame_pairs_keypoints
 from phase3_5_dense_flow import process_all_frames_dense_flow
-from phase4_tracking import track_cracks_across_frames
+from phase4_tracking import track_cracks_across_frames, CrackTracker
+from phase5_track_merging import merge_fragmented_tracks
 from utils import create_output_directories
+import json
+import glob
 
 # Configure logging
 logging.basicConfig(
@@ -38,6 +41,17 @@ app = FastAPI(
     description="Computer vision pipeline for crack detection and tracking in infrastructure",
     version="1.0.0"
 )
+
+# Ensure existing jobs are discovered on startup even if lifespan is not wired
+@app.on_event("startup")
+async def _startup_scan_jobs():
+    try:
+        create_output_directories()
+        if not os.path.exists(DEFAULT_MODEL_PATH):
+            logger.warning(f"Default model not found: {DEFAULT_MODEL_PATH}")
+        scan_existing_jobs()
+    except Exception as e:
+        logger.error(f"Startup initialization failed: {e}")
 
 # CORS middleware
 app.add_middleware(
@@ -55,6 +69,171 @@ processing_jobs: Dict[str, Dict[str, Any]] = {}
 DEFAULT_MODEL_PATH = "best-16-500-epoch.pt"
 
 
+def update_job_phase(job_id: str, phase: str, results: Optional[Dict[str, Any]] = None) -> None:
+    """
+    Update job phase and save metadata.
+
+    Args:
+        job_id: Job identifier
+        phase: Current phase name
+        results: Optional phase results to store
+    """
+    job = processing_jobs[job_id]
+    job["phase"] = phase
+    if results:
+        if "results" not in job:
+            job["results"] = {}
+        job["results"][phase] = results
+    save_job_metadata(job_id, job)
+
+
+def save_job_metadata(job_id: str, job_data: Dict[str, Any]) -> None:
+    """
+    Save job metadata to disk for persistence across server restarts.
+
+    Args:
+        job_id: Job identifier
+        job_data: Job data dictionary
+    """
+    try:
+        job_dir = job_data.get("job_dir")
+        if job_dir and os.path.exists(job_dir):
+            metadata_path = os.path.join(job_dir, "job_metadata.json")
+            # Create a clean copy without potentially large data
+            metadata = {
+                "job_id": job_id,
+                "status": job_data.get("status"),
+                "video_path": job_data.get("video_path"),
+                "job_dir": job_data.get("job_dir"),
+                "config": job_data.get("config"),
+                "phase": job_data.get("phase"),
+                "created_at": job_data.get("created_at"),
+                "results": job_data.get("results", {})
+            }
+            with open(metadata_path, 'w') as f:
+                json.dump(metadata, f, indent=2)
+            logger.debug(f"Saved metadata for job {job_id}")
+    except Exception as e:
+        logger.warning(f"Failed to save metadata for job {job_id}: {e}")
+
+
+def load_job_metadata(job_dir: str) -> Optional[Dict[str, Any]]:
+    """
+    Load job metadata from disk.
+
+    Args:
+        job_dir: Job directory path
+
+    Returns:
+        Job metadata dictionary or None if not found/invalid
+    """
+    try:
+        metadata_path = os.path.join(job_dir, "job_metadata.json")
+        if os.path.exists(metadata_path):
+            with open(metadata_path, 'r') as f:
+                return json.load(f)
+    except Exception as e:
+        logger.warning(f"Failed to load metadata from {job_dir}: {e}")
+    return None
+
+
+def detect_job_status(job_dir: str) -> str:
+    """
+    Detect job status based on existing output files and directories.
+
+    Args:
+        job_dir: Job directory path
+
+    Returns:
+        Detected status string
+    """
+    if not os.path.exists(job_dir):
+        return "failed"
+
+    # Check for various output indicators
+    video_frames_dir = os.path.join(job_dir, "video_frames")
+    yolo_dir = os.path.join(job_dir, "yolo_output")
+    keypoints_dir = os.path.join(job_dir, "keypoint_traces")
+    dense_flow_dir = os.path.join(job_dir, "dense_flow")
+    tracks_dir = os.path.join(job_dir, "tracks")
+    tracks_post_merge_dir = os.path.join(job_dir, "tracks_post_merge")
+
+    # Check completion markers in reverse order (latest phases first)
+    if os.path.exists(tracks_post_merge_dir) and os.listdir(tracks_post_merge_dir):
+        return "completed"  # Phase 5 completed
+    elif os.path.exists(tracks_dir) and os.listdir(tracks_dir):
+        return "completed"  # Phase 4 completed (can run Phase 5)
+    elif os.path.exists(dense_flow_dir) and os.listdir(dense_flow_dir):
+        return "completed"  # Phase 3.5 completed
+    elif os.path.exists(keypoints_dir) and os.path.exists(os.path.join(keypoints_dir, "pairs")):
+        return "completed"  # Phase 3 completed
+    elif os.path.exists(yolo_dir) and os.listdir(yolo_dir):
+        return "completed"  # Phase 1-2 completed
+    elif os.path.exists(video_frames_dir) and os.listdir(video_frames_dir):
+        return "completed"  # Phase 0 completed
+    else:
+        return "uploaded"  # Only uploaded, no processing done
+
+
+def scan_existing_jobs() -> None:
+    """
+    Scan the jobs directory and recover existing jobs into memory.
+    Called on startup to restore job state from disk.
+    """
+    jobs_base_dir = "jobs"
+    if not os.path.exists(jobs_base_dir):
+        logger.info("No jobs directory found, starting with empty job state")
+        return
+
+    recovered_count = 0
+
+    try:
+        # Find all job directories
+        job_dirs = glob.glob(os.path.join(jobs_base_dir, "*"))
+        job_dirs = [d for d in job_dirs if os.path.isdir(d)]
+
+        for job_dir in job_dirs:
+            job_id = os.path.basename(job_dir)
+
+            # Skip if not a valid UUID-like job ID
+            if len(job_id) != 36 or job_id.count('-') != 4:
+                continue
+
+            # Try to load metadata
+            metadata = load_job_metadata(job_dir)
+            if metadata:
+                # Use saved metadata
+                job_data = metadata.copy()
+            else:
+                # Create minimal job data if no metadata file
+                video_files = glob.glob(os.path.join(job_dir, "*.mp4"))
+                video_files.extend(glob.glob(os.path.join(job_dir, "*.mov")))
+                video_files.extend(glob.glob(os.path.join(job_dir, "*.avi")))
+
+                video_path = video_files[0] if video_files else None
+                job_data = {
+                    "job_id": job_id,
+                    "video_path": video_path,
+                    "job_dir": job_dir,
+                    "config": {},
+                    "results": {}
+                }
+
+            # Detect current status
+            job_data["status"] = detect_job_status(job_dir)
+
+            # Add to memory
+            processing_jobs[job_id] = job_data
+            recovered_count += 1
+
+            logger.info(f"Recovered job {job_id}: status={job_data['status']}")
+
+    except Exception as e:
+        logger.error(f"Failed to scan existing jobs: {e}")
+
+    logger.info(f"Recovered {recovered_count} existing jobs from disk")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Initialize application on startup and cleanup on shutdown."""
@@ -68,6 +247,9 @@ async def lifespan(_app: FastAPI):
         logger.warning(f"Default model not found: {DEFAULT_MODEL_PATH}")
     else:
         logger.info(f"Default model found: {DEFAULT_MODEL_PATH}")
+
+    # Recover existing jobs from disk
+    scan_existing_jobs()
 
     yield
 
@@ -92,6 +274,8 @@ class PipelineConfig(BaseModel):
     phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4"]
     frame_start: Optional[int] = 1  # Frame number to start from (1-indexed)
     max_frames: Optional[int] = None  # Maximum number of frames to process
+    # New: start at a specific phase and run all following phases (overrides phases_to_run)
+    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5"
 
 
 class VideoMetadata(BaseModel):
@@ -113,7 +297,8 @@ async def root():
             "Phase 1: Tiled YOLO Inference",
             "Phase 2: Polygon Cleanup and Filtering",
             "Phase 3: Multi-scale Keypoint Matching",
-            "Phase 4: Cross-frame Crack Tracking"
+            "Phase 4: Cross-frame Crack Tracking",
+            "Phase 5: Track Merging"
         ]
     }
 
@@ -178,12 +363,16 @@ async def upload_video(file: UploadFile = File(...)):
     cap.release()
 
     # Initialize job status
-    processing_jobs[job_id] = {
+    job_data = {
         "status": "uploaded",
         "video_path": video_path,
         "job_dir": job_dir,
         "created_at": asyncio.get_event_loop().time()
     }
+    processing_jobs[job_id] = job_data
+
+    # Save job metadata to disk
+    save_job_metadata(job_id, job_data)
 
     logger.info(f"Video uploaded for job {job_id}: {file.filename} -> {video_path}")
 
@@ -239,7 +428,8 @@ async def start_processing(
 
     job = processing_jobs[job_id]
 
-    if job["status"] not in ["uploaded", "failed"]:
+    # Allow re-running completed jobs; only block if already queued or running
+    if job["status"] in ["pending", "running"]:
         raise HTTPException(status_code=400, detail=f"Job already {job['status']}")
 
     # Validate frame limit parameters
@@ -252,6 +442,9 @@ async def start_processing(
     # Update job status
     job["status"] = "pending"
     job["config"] = config.model_dump()
+
+    # Save updated job metadata
+    save_job_metadata(job_id, job)
 
     # Start background processing
     background_tasks.add_task(run_pipeline_background, job_id, config)
@@ -271,6 +464,9 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
     job["status"] = "running"
     job["results"] = {}
 
+    # Save running status
+    save_job_metadata(job_id, job)
+
     try:
         video_path = job["video_path"]
         job_dir = job["job_dir"]
@@ -280,8 +476,26 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
         os.chdir(job_dir)
 
         try:
+            # Build the phase execution plan
+            phases_order = [
+                "phase0", "phase1", "phase2",
+                "phase3", "phase3_5", "phase4", "phase5"
+            ]
+            if config.start_phase:
+                try:
+                    start_idx = phases_order.index(config.start_phase)
+                    planned_phases = set(phases_order[start_idx:])
+                except ValueError:
+                    # Invalid start_phase; fall back to existing behavior
+                    planned_phases = set(phases_order) if config.run_all_phases else set(config.phases_to_run or [])
+            else:
+                planned_phases = set(phases_order) if config.run_all_phases else set(config.phases_to_run or [])
+
+            def should_run(phase: str) -> bool:
+                return phase in planned_phases
+
             # Phase 0: Frame Extraction
-            if config.run_all_phases or "phase0" in (config.phases_to_run or []):
+            if should_run("phase0"):
                 logger.info(f"Job {job_id}: Starting Phase 0 - Frame Extraction")
                 job["phase"] = "phase0"
 
@@ -306,7 +520,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 logger.info(f"Job {job_id}: Phase 0 complete - {frame_count} frames extracted")
 
             # Phase 1: YOLO Inference
-            if config.run_all_phases or "phase1" in (config.phases_to_run or []):
+            if should_run("phase1"):
                 logger.info(f"Job {job_id}: Starting Phase 1 - YOLO Inference")
                 job["phase"] = "phase1"
 
@@ -323,7 +537,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 logger.info(f"Job {job_id}: Phase 1 complete - {phase1_results['total_detections']} detections")
 
             # Phase 2: Polygon Cleanup
-            if config.run_all_phases or "phase2" in (config.phases_to_run or []):
+            if should_run("phase2"):
                 logger.info(f"Job {job_id}: Starting Phase 2 - Polygon Cleanup")
                 job["phase"] = "phase2"
 
@@ -335,7 +549,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 logger.info(f"Job {job_id}: Phase 2 complete - {phase2_results['total_cleaned_detections']} cleaned")
 
             # Phase 3: Keypoint Matching
-            if config.run_all_phases or "phase3" in (config.phases_to_run or []):
+            if should_run("phase3"):
                 logger.info(f"Job {job_id}: Starting Phase 3 - Keypoint Matching")
                 job["phase"] = "phase3"
 
@@ -347,7 +561,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 logger.info(f"Job {job_id}: Phase 3 complete - {phase3_results['total_matches']} matches")
 
             # Phase 3.5: Dense Optical Flow
-            if config.run_all_phases or "phase3_5" in (config.phases_to_run or []):
+            if should_run("phase3_5"):
                 logger.info(f"Job {job_id}: Starting Phase 3.5 - Dense Optical Flow")
                 job["phase"] = "phase3_5"
 
@@ -358,13 +572,12 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 job["results"]["phase3_5"] = phase3_5_results
                 logger.info(f"Job {job_id}: Phase 3.5 complete - {phase3_5_results['processed_pairs']} flow fields")
 
-            # Phase 4: Crack Tracking
-            if config.run_all_phases or "phase4" in (config.phases_to_run or []):
-                logger.info(f"Job {job_id}: Starting Phase 4 - Crack Tracking")
-                job["phase"] = "phase4"
+            # Compute dense_flow_dir availability once for later phases
+            dense_flow_dir = "keypoint_traces/dense_flow" if os.path.exists("keypoint_traces/dense_flow") else None
 
-                # Check if dense flow is available
-                dense_flow_dir = "keypoint_traces/dense_flow" if os.path.exists("keypoint_traces/dense_flow") else None
+            # Phase 4: Crack Tracking
+            if should_run("phase4"):
+                logger.info(f"Job {job_id}: Starting Phase 4 - Crack Tracking")
 
                 phase4_results = track_cracks_across_frames(
                     frames_dir="video_frames",
@@ -373,13 +586,49 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                     output_dir="tracks",
                     dense_flow_dir=dense_flow_dir
                 )
-                job["results"]["phase4"] = phase4_results
+                update_job_phase(job_id, "phase4", phase4_results)
                 logger.info(f"Job {job_id}: Phase 4 complete - {phase4_results['total_tracks']} tracks")
+
+            # Phase 5: Track Merging
+            if should_run("phase5"):
+                logger.info(f"Job {job_id}: Starting Phase 5 - Track Merging")
+
+                phase5_results = merge_fragmented_tracks(
+                    tracks_dir="tracks",
+                    frames_dir="video_frames",
+                    dense_flow_dir=dense_flow_dir,
+                    output_tracks_dir="tracks_post_merge"
+                )
+                update_job_phase(job_id, "phase5", phase5_results)
+                logger.info(f"Job {job_id}: Phase 5 complete - "
+                          f"{phase5_results.get('tracks_before', 0)} → "
+                          f"{phase5_results.get('tracks_after', 0)} tracks "
+                          f"({phase5_results.get('total_merges', 0)} merges)")
+
+                # Generate fresh overlays for post-merge tracks without altering Phase 4 outputs
+                try:
+                    tracker_post = CrackTracker()
+                    loaded_count = tracker_post.load_tracks_from_directory("tracks_post_merge")
+                    if loaded_count > 0:
+                        tracker_post.generate_track_overlays(
+                            frames_dir="video_frames",
+                            output_dir="tracks_post_merge",
+                            cleaned_dir="cleaned_detections",
+                            dense_flow_dir=None
+                        )
+                        logger.info("Job %s: Generated post-merge track overlays in tracks_post_merge", job_id)
+                    else:
+                        logger.warning("Job %s: No tracks loaded for post-merge overlays", job_id)
+                except Exception as e:
+                    logger.warning(f"Job {job_id}: Failed to generate post-merge overlays: {e}")
 
             # Mark as completed
             job["status"] = "completed"
             job["phase"] = "complete"
             logger.info(f"Job {job_id}: Pipeline completed successfully")
+
+            # Save completion status
+            save_job_metadata(job_id, job)
 
         finally:
             # Restore original working directory
@@ -389,6 +638,9 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
         job["status"] = "failed"
         job["error"] = str(e)
         logger.error(f"Job {job_id}: Pipeline failed - {str(e)}")
+
+        # Save failure status
+        save_job_metadata(job_id, job)
 
 
 @app.get("/status/{job_id}", response_model=ProcessingStatus)

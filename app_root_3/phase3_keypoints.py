@@ -10,7 +10,7 @@ import math
 
 from config import (
     SCALES, LOWE_RATIO, RANSAC_CONFIDENCE,
-    GRID_CELL_FRAC, FEATURE_LIMITS, MIN_FEATURES_PER_CELL, FILTER_TYPES,
+    GRID_CELL_FRAC, FEATURE_LIMITS, MIN_FEATURES_PER_CELL, FILTER_VARIANTS,
     LOCAL_RANSAC_CELL_SIZE_FRAC, LOCAL_MOTION_ANGLE_THRESHOLD,
     LOCAL_MOTION_MAGNITUDE_RATIO, LOCAL_RANSAC_MIN_VECTORS
 )
@@ -18,7 +18,7 @@ from schemas import (
     KeypointMatch, TransformModel, GridCell, GridCoverage, KeypointPair,
     ImageSize, save_json
 )
-from utils import draw_keypoint_overlay, get_ransac_threshold, get_nms_radius, ensure_spatial_distribution, apply_image_filter, get_filter_suffix
+from utils import draw_keypoint_overlay, get_ransac_threshold, get_nms_radius, ensure_spatial_distribution, apply_image_filter_variant, get_filter_variant_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ class MultiScaleKeypointMatcher:
             save_scale_images: Whether to save scaled frame images
 
         Returns:
-            Dictionary mapping (scale, filter_type) -> (keypoints, descriptors)
+            Dictionary mapping (scale, filter_key) -> (keypoints, descriptors)
         """
         features = {}
 
@@ -73,9 +73,12 @@ class MultiScaleKeypointMatcher:
                 new_width = int(image.shape[1] * scale)
                 scaled_img = cv2.resize(image, (new_width, new_height))
 
-            for filter_type in FILTER_TYPES:
-                # Apply filter to scaled image
-                filtered_img = apply_image_filter(scaled_img, filter_type)
+            for base_filter, variant, params in FILTER_VARIANTS:
+                # Create filter key for storage
+                filter_key = f"{base_filter}_{variant}" if base_filter != "original" else "original"
+
+                # Apply filter variant to scaled image
+                filtered_img = apply_image_filter_variant(scaled_img, base_filter, variant, params)
 
                 # Save filtered scaled image for debugging
                 if save_scale_images and frame_id is not None:
@@ -83,7 +86,7 @@ class MultiScaleKeypointMatcher:
                     os.makedirs(scale_dir, exist_ok=True)
 
                     # Save filtered image
-                    filter_suffix = get_filter_suffix(filter_type)
+                    filter_suffix = get_filter_variant_suffix(base_filter, variant)
                     scale_filename = f"frame_{frame_id:06d}_scale_{scale:.3f}{filter_suffix}.png"
                     scale_path = os.path.join(scale_dir, scale_filename)
                     cv2.imwrite(scale_path, filtered_img)
@@ -92,11 +95,11 @@ class MultiScaleKeypointMatcher:
                 keypoints, descriptors = self.detector.detectAndCompute(filtered_img, None)
 
                 if keypoints is None or descriptors is None or len(keypoints) == 0:
-                    logger.warning(f"No features detected at scale {scale} filter {filter_type} for frame {frame_id}")
-                    features[(scale, filter_type)] = ([], np.array([]))
+                    logger.warning(f"No features detected at scale {scale} filter {filter_key} for frame {frame_id}")
+                    features[(scale, filter_key)] = ([], np.array([]))
                     continue
 
-                logger.info(f"Scale {scale} filter {filter_type}: detected {len(keypoints)} features for frame {frame_id}")
+                logger.info(f"Scale {scale} filter {filter_key}: detected {len(keypoints)} features for frame {frame_id}")
 
                 # Save keypoint visualization for debugging
                 if save_scale_images and frame_id is not None:
@@ -105,7 +108,7 @@ class MultiScaleKeypointMatcher:
                     keypoint_img = cv2.drawKeypoints(filtered_img_color, keypoints, None,
                                                    color=(0, 255, 0), flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS)
 
-                    filter_suffix = get_filter_suffix(filter_type)
+                    filter_suffix = get_filter_variant_suffix(base_filter, variant)
                     kp_filename = f"frame_{frame_id:06d}_scale_{scale:.3f}{filter_suffix}_keypoints.png"
                     kp_path = os.path.join(scale_dir, kp_filename)
                     cv2.imwrite(kp_path, keypoint_img)
@@ -149,7 +152,7 @@ class MultiScaleKeypointMatcher:
                     )
                     renormalized_keypoints.append(new_kp)
 
-                features[(scale, filter_type)] = (renormalized_keypoints, descriptors)
+                features[(scale, filter_key)] = (renormalized_keypoints, descriptors)
 
         return features
 
@@ -162,13 +165,15 @@ class MultiScaleKeypointMatcher:
             features_B: Features from frame B
 
         Returns:
-            List of (keypoint_A, keypoint_B, distance, (scale, filter_type)) tuples
+            List of (keypoint_A, keypoint_B, distance, (scale, filter_key)) tuples
         """
         all_matches = []
 
         for scale in SCALES:
-            for filter_type in FILTER_TYPES:
-                key = (scale, filter_type)
+            for base_filter, variant, params in FILTER_VARIANTS:
+                # Create filter key for lookup
+                filter_key = f"{base_filter}_{variant}" if base_filter != "original" else "original"
+                key = (scale, filter_key)
                 if key not in features_A or key not in features_B:
                     continue
 
@@ -193,7 +198,7 @@ class MultiScaleKeypointMatcher:
                 for match in good_matches:
                     kp_a = kp_A[match.queryIdx]
                     kp_b = kp_B[match.trainIdx]
-                    all_matches.append((kp_a, kp_b, match.distance, (scale, filter_type)))
+                    all_matches.append((kp_a, kp_b, match.distance, (scale, filter_key)))
 
         logger.info(f"Found {len(all_matches)} matches across all scales and filters")
         return all_matches
@@ -537,10 +542,10 @@ def process_frame_pair_keypoints(frame_A_id: int, frame_B_id: int,
     keypoints_A = []
     keypoints_B = []
 
-    for kp_a, kp_b, distance, (scale, filter_type) in result["inlier_matches"]:
+    for kp_a, kp_b, distance, (scale, filter_key) in result["inlier_matches"]:
         match = KeypointMatch(
             scale=scale,
-            filter_type=filter_type,
+            filter_type=filter_key,
             kp_A={"x": float(kp_a.pt[0]), "y": float(kp_a.pt[1])},
             kp_B={"x": float(kp_b.pt[0]), "y": float(kp_b.pt[1])},
             quality={"dist": float(distance), "inlier": True}

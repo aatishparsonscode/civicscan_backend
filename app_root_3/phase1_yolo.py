@@ -203,7 +203,8 @@ def process_frame(frame_path: str, model: YOLOCrackDetector, output_dir: str = "
         polygon_data.append({
             'id': det.id,
             'polygon': det.polygon,
-            'score': det.score
+            'score': det.score,
+            'class': det.class_name
         })
 
     overlay_image = draw_polygon_overlay(image, polygon_data)

@@ -28,7 +28,57 @@ FONT_SCALE_BASE = 0.5            # base font scale, adjusted by image size
 NMS_RADIUS_FRAC = 0.0005         # fraction of min(width, height) for NMS radius (very small for cracks)
 MIN_FEATURES_PER_CELL = 5        # minimum keypoints per grid cell
 
-# Multi-filter feature detection
+# Multi-filter feature detection with parameter variants
+# Each filter variant is a tuple: (base_filter_type, variant_name, parameters_dict)
+FILTER_VARIANTS = [
+    # Original (no variants)
+    ("original", "default", {}),
+
+    # Lines filter variants (Gabor wavelength and sigma variations)
+    ("lines", "current", {"wavelength": 8, "sigma": 2}),
+    ("lines", "tight", {"wavelength": 4, "sigma": 1.5}),  # Fine cracks
+    ("lines", "wide", {"wavelength": 16, "sigma": 3}),    # Major cracks
+
+    # Blobs filter variants (LoG scale variations)
+    ("blobs", "current", {"scales": [1.0, 2.0, 4.0, 8.0]}),
+    ("blobs", "small", {"scales": [0.5, 1.0, 2.0, 4.0]}),   # Small potholes
+    ("blobs", "large", {"scales": [2.0, 4.0, 8.0, 16.0]}),  # Large defects
+
+    # Sharpening filter variants (unsharp masking strength)
+    ("sharpening", "light", {"alpha": 0.3}),
+    ("sharpening", "medium", {"alpha": 0.8}),
+    ("sharpening", "strong", {"alpha": 1.5}),
+
+    # CLAHE filter variants (contrast and tile size)
+    ("clahe", "conservative", {"clip_limit": 2.0, "tile_grid_size": (4, 4)}),
+    ("clahe", "balanced", {"clip_limit": 3.0, "tile_grid_size": (8, 8)}),
+    ("clahe", "aggressive", {"clip_limit": 5.0, "tile_grid_size": (16, 16)}),
+
+    # Black-hat filter variants (kernel size for different crack widths)
+    ("blackhat", "thin", {"kernel_size": (3, 15)}),     # Thin cracks
+    ("blackhat", "medium", {"kernel_size": (5, 20)}),   # Standard cracks
+    ("blackhat", "thick", {"kernel_size": (7, 25)}),    # Wide cracks
+
+    # Frangi vesselness filter variants (multi-scale tubular structure detection)
+    ("frangi", "fine", {"sigmas": [0.5, 1.0, 1.5], "beta1": 0.5, "beta2": 15}),      # Small crack networks
+    ("frangi", "medium", {"sigmas": [1.0, 2.0, 3.0], "beta1": 0.5, "beta2": 15}),    # Standard crack networks
+    ("frangi", "coarse", {"sigmas": [2.0, 4.0, 6.0], "beta1": 0.5, "beta2": 15}),    # Large crack networks
+
+    # Ridge detection filter variants (steerable Gaussian derivatives)
+    ("ridge", "thin", {"sigma": 1.0, "ridge_width": 2}),      # Thin linear cracks
+    ("ridge", "medium", {"sigma": 2.0, "ridge_width": 4}),    # Standard linear cracks
+    ("ridge", "thick", {"sigma": 3.0, "ridge_width": 6}),     # Wide linear cracks
+
+    # Coherence enhancement filter variants (linear structure continuity)
+    ("coherence", "conservative", {"sigma": 1.0, "rho": 2.0}),    # Mild enhancement
+    ("coherence", "aggressive", {"sigma": 2.0, "rho": 4.0}),      # Strong enhancement
+
+    # White top-hat filter variants (bright linear feature detection)
+    ("tophat", "small", {"kernel_size": (3, 9)}),      # Small bright features
+    ("tophat", "large", {"kernel_size": (7, 21)}),     # Large bright features
+]
+
+# Backward compatibility - keep original FILTER_TYPES for any legacy code
 FILTER_TYPES = ["original", "lines", "blobs"]  # 3 filter types × 5 scales = 15 feature sets
 
 # Localized motion vector RANSAC
@@ -145,6 +195,11 @@ MIN_GLOBAL_IOU = 0.10                      # IoU threshold to merge based on glo
 MIN_GLOBAL_COVERAGE = 0.30                 # Coverage threshold (min of A,B) to merge
 PROJECTION_VIZ = True                      # Save projection visuals into tracks_post_merge_2
 
+# Phase 5: Class-gated merging policy after strict class tracking in Phase 4
+# "strict": only merge when both tracks have same non-unknown class_label
+# "allow_unknown": allow merge if classes match OR either side is 'unknown'
+PHASE5_CLASS_POLICY = "strict"
+
 # Phase 6: Best frame selection parameters
 PHASE6_EDGE_TOL_FRAC = 0.01                # 1% of frame dimension
 PHASE6_AREA_WEIGHT = 0.3                   # Weight for normalized area
@@ -154,3 +209,82 @@ PHASE6_EDGE_WEIGHT = 0.2                   # Weight for edge bonus (1 if not nea
 # Phase 7: Best-frames video
 PHASE7_SLOWDOWN_FACTOR = 10                # 10x slower (repeat frames this many times)
 PHASE7_OUTPUT_NAME = "best_highlight_slow.mp4"
+
+# Phase 6.5: Cross-class arbitration (winner-per-polygon on best frames)
+ENABLE_CROSS_CLASS_ARBITRATION = True
+ARBITRATION_MAX_BEST_FRAME_GAP = 30        # Only arbitrate if |fA - fB| <= 30
+ARBITRATION_MIN_OVERLAP_PIXELS = 1         # Minimum overlapping pixels to consider a collision
+ARBITRATION_TIE_BREAK = "prefer_pothole"   # Options: "prefer_crack", "prefer_pothole", "larger_area"
+
+# Phase 8: Pavement trimming parameters
+# Phase 8: Multi-Scale Texture Analysis Parameters
+PHASE8_BBOX_PADDING_RATIO = 0.2            # Bounding box padding as fraction of polygon dimensions
+PHASE8_MIN_POLYGON_AREA = 10                # Minimum area for trimmed polygons to keep
+PHASE8_ENABLE_COMPARISON_VIZ = True         # Generate texture class visualizations
+
+# Multi-scale patch extraction
+PHASE8_PATCH_SIZES = [4, 16, 32, 64]        # Patch sizes for multi-scale analysis (micro, small, medium, large)
+PHASE8_PATCH_STRIDE_RATIO = 0.5             # Stride as fraction of patch size (0.5 = 50% overlap)
+PHASE8_MIN_POLYGON_COVERAGE = 0.1           # Minimum polygon coverage for patch inclusion (10%)
+
+# Perspective-adaptive scaling
+PHASE8_ENABLE_PERSPECTIVE_SCALING = True    # Enable perspective-adaptive patch sizing
+PHASE8_MIN_PATCH_SIZE = 4                   # Minimum patch size at horizon (far away)
+PHASE8_MAX_PATCH_SIZE = 64                  # Maximum patch size at bottom (close to camera)
+PHASE8_PERSPECTIVE_SCALE_POWER = 1.0        # Scaling curve power (1.0 = linear, >1.0 = more aggressive near bottom)
+
+# Local Binary Pattern (LBP) parameters
+PHASE8_LBP_POINTS = 8                       # Number of LBP sampling points
+PHASE8_LBP_RADIUS = 1                       # LBP sampling radius in pixels
+PHASE8_LBP_BINS = 32                        # Number of histogram bins per patch scale
+
+# Morphological smoothing
+PHASE8_MORPH_KERNEL_SIZE = 3                # Kernel size for morphological operations (open/close)
+PHASE8_SMOOTH_CRACK_MASK = False            # If True, apply morph smoothing to crack mask (off = no smoothing)
+
+# Pure pavement reference sampling
+PHASE8_ENABLE_PAVEMENT_REFERENCE = True     # Sample pure pavement from polygon-free regions
+PHASE8_PAVEMENT_SAMPLE_REGIONS = 4          # Number of regions to sample for pavement reference
+PHASE8_PAVEMENT_PATCHES_PER_REGION = 20     # Number of patches to sample per region
+PHASE8_MIN_PAVEMENT_REGION_SIZE = 100       # Minimum size for pavement sampling regions (pixels)
+
+# Phase 8: Segmentation overlay (mini_crack_seg)
+PHASE8_SEG_MODEL_PATH = "app_root_3/mini_crack_seg.pt"  # Path to segmentation model (.pt)
+PHASE8_SEG_THRESHOLD = 0.5                    # Threshold for binary mask if 1-channel output
+PHASE8_SEG_DEVICE = "cpu"                     # Device for inference: "cpu" or "cuda"
+PHASE8_SEG_TILE_SIZE = 640                    # Square tile size for YOLOv8n
+PHASE8_SEG_TILE_OVERLAP = 0                   # Overlap in pixels between tiles (0 = none)
+PHASE8_SEG_TILE_OVERLAP_FRAC = 0.0            # Preferred: overlap as fraction of frame min(H,W)
+PHASE8_SEG_OVERLAY_ALPHA = 0.4                # Alpha for predicted mask overlay
+PHASE8_SAVE_TILE_OVERLAYS = True              # Save per-tile overlay images for debugging
+PHASE8_SEG_VERBOSE = True                     # Enable verbose logs from Ultralytics model
+
+# Phase 8: Crack Measurement (orientation/type)
+PHASE8_CLASSIFY_ELONGATION_THRESH = 2.0       # BBox elongation threshold to consider linear
+PHASE8_CLASSIFY_LINEARITY_RATIO_THRESH = 5.0  # PCA variance ratio (lambda1/lambda2) to consider linear
+PHASE8_LONGITUDINAL_ANGLE_THRESH_DEG = 30.0   # Angle to vertical <= this => longitudinal
+PHASE8_MIN_POLYGON_POINTS = 5                 # Minimum polygon points to consider
+PHASE8_MEASUREMENT_ENABLE_OVERLAY = True      # Save overlays with principal axis and label
+PHASE8_STRICT_LINEARITY_RATIO_THRESH = 10.0   # Strict gate: lambda1/lambda2 >= this
+PHASE8_STRICT_LINEARITY_R2_THRESH = 0.90      # Strict gate: lam1/(lam1+lam2) >= this
+PHASE8_STRICT_ELONGATION_THRESH = 3.0         # Strict gate: axis elongation (L/W) >= this
+PHASE8_TRANSVERSAL_ANGLE_THRESH_DEG = 20.0    # Angle to horizontal <= this => transversal
+
+# Robust linear fit (residual-based) with outlier rejection
+PHASE8_RANSAC_ENABLE = True                   # Use RANSAC if sklearn is available; fallback to PCA otherwise
+PHASE8_EDGE_SAMPLE_STEP_PX = 2                # Sample polygon edges every N pixels for fitting
+PHASE8_RESIDUAL_ORTH_THRESH_PX = 3.0          # Max orthogonal distance (px) to count as inlier
+PHASE8_MIN_INLIER_RATIO = 0.7                 # Min fraction of inliers to accept a line
+PHASE8_MAX_RMSE_INLIERS_PX = 3.0              # Max RMSE over inliers (px) to accept a line
+
+# Overlay detail for Phase 8 measurement
+PHASE8_MEASUREMENT_DRAW_POINTS = True         # Draw inlier (green) and outlier (red) points
+PHASE8_MEASUREMENT_POINT_RADIUS = 2           # Radius (px) for point markers
+
+# Conservative trimming controls
+PHASE8_MAX_SHRINK_FRACTION = 0.2            # Max allowed polygon area reduction (e.g., 0.2 = at most 20% smaller)
+
+# Far-field improvements (denser sampling near top of image)
+PHASE8_TOP_HEAVY_SAMPLING = True            # Enable denser vertical sampling near top of frame
+PHASE8_TOP_REGION_FRAC = 0.3                # Top region fraction of image height for dense sampling
+PHASE8_TOP_ROW_STEP = 1                     # Row step (in pixels) within the top region when dense sampling is enabled

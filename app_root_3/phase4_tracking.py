@@ -34,6 +34,8 @@ class CrackTracker:
         self.tracks: Dict[int, Dict[int, List[Dict]]] = {}  # crack_id -> {frame_id -> [polygons]}
         self.next_crack_id = 0
         self.crack_owner: Dict[Tuple[int, str], int] = {}  # (frame_id, polygon_id) -> crack_id
+        # Track class label (strict class consistency)
+        self.track_class: Dict[int, str] = {}
 
         # Memory optimization: caching and reuse
         self.dense_flow_cache: Dict[Tuple[int, int], Dict] = {}  # (frame_A, frame_B) -> flow_data
@@ -306,6 +308,9 @@ class CrackTracker:
 
             self.tracks[crack_id] = {frame_id: [polygon_data]}
             self.crack_owner[(frame_id, polygon_data['id'])] = crack_id
+            # Initialize track class
+            cls = polygon_data.get('class') or polygon_data.get('class_name') or 'unknown'
+            self.track_class[crack_id] = cls
 
     def map_keypoints_to_frame(self, keypoints: List[Tuple[float, float]],
                               transform_matrix: np.ndarray,
@@ -460,6 +465,11 @@ class CrackTracker:
             crack_id = self.crack_owner.get((frame_A_id, poly_A['id']))
             if crack_id is None:
                 continue
+            # Strict class consistency: ensure polygon A matches track class
+            class_A = poly_A.get('class') or poly_A.get('class_name') or 'unknown'
+            track_cls = self.track_class.get(crack_id, class_A)
+            if track_cls != class_A:
+                continue
 
             # Extract pixels from polygon A
             polygon_A_coords = poly_A['polygon']
@@ -480,6 +490,10 @@ class CrackTracker:
 
             # Check overlap with all polygons in frame B
             for poly_B in polygons_B:
+                # Enforce class equality between A and B
+                class_B = poly_B.get('class') or poly_B.get('class_name') or 'unknown'
+                if class_A != class_B:
+                    continue
                 pixels_B = polygon_B_pixels[poly_B['id']]
 
                 if not pixels_B:
@@ -550,10 +564,15 @@ class CrackTracker:
                 # merge them under the lowest crack ID
                 associated_cracks = polygon_assignments[poly_B_id]
                 if len(associated_cracks) > 1:
-                    # Merge all associated cracks under the lowest ID
-                    target_crack_id = min(associated_cracks)
+                    # Strict class: only cracks with same class as poly_B
+                    class_B = poly_B_data.get('class') or poly_B_data.get('class_name') or 'unknown'
+                    consistent = [cid for cid in associated_cracks if self.track_class.get(cid, class_B) == class_B]
+                    if consistent:
+                        target_crack_id = min(consistent)
+                    else:
+                        target_crack_id = None
 
-                    for source_crack_id in associated_cracks:
+                    for source_crack_id in (consistent if consistent else []):
                         if source_crack_id != target_crack_id:
                             # Merge source_crack_id into target_crack_id
                             if source_crack_id in self.tracks:
@@ -570,8 +589,17 @@ class CrackTracker:
 
                                 # Remove the merged track
                                 del self.tracks[source_crack_id]
+                                # Cleanup class map
+                                if source_crack_id in self.track_class:
+                                    del self.track_class[source_crack_id]
 
-                    crack_id = target_crack_id
+                    if target_crack_id is not None:
+                        crack_id = target_crack_id
+                        self.track_class[target_crack_id] = class_B
+                    else:
+                        # No class-consistent merge; require class match to add B to existing crack
+                        if self.track_class.get(crack_id) != (poly_B_data.get('class') or poly_B_data.get('class_name') or 'unknown'):
+                            continue
 
                 # Add to existing track
                 if crack_id not in self.tracks:
@@ -581,6 +609,10 @@ class CrackTracker:
 
                 self.tracks[crack_id][frame_B_id].append(poly_B_data)
                 self.crack_owner[(frame_B_id, poly_B_id)] = crack_id
+                # Ensure class is set for crack_id
+                clsB = poly_B_data.get('class') or poly_B_data.get('class_name') or 'unknown'
+                if crack_id not in self.track_class:
+                    self.track_class[crack_id] = clsB
 
         # Create new tracks for unassigned polygons in frame B
         assigned_polygon_B_ids = set(assignment['poly_B_id'] for assignment in assignments)
@@ -593,6 +625,9 @@ class CrackTracker:
 
                 self.tracks[crack_id] = {frame_B_id: [poly_B]}
                 self.crack_owner[(frame_B_id, poly_B['id'])] = crack_id
+                # Set class for new track
+                clsB = poly_B.get('class') or poly_B.get('class_name') or 'unknown'
+                self.track_class[crack_id] = clsB
                 new_tracks += 1
 
         # Calculate statistics
@@ -947,6 +982,7 @@ class CrackTracker:
                             'id': f"crack_{crack_id:06d}",
                             'polygon': poly_data['polygon'],
                             'score': poly_data.get('score', 0.0),
+                            'class': poly_data.get('class') or poly_data.get('class_name'),
                             'crack_id': crack_id,
                             'color': crack_colors[crack_id]
                         })
@@ -1176,6 +1212,7 @@ class CrackTracker:
 
                 # Combine all polygons for this crack in this frame
                 all_polygons = []
+                all_classes = []
                 total_area = 0.0
                 total_score = 0.0
                 total_weight = 0.0
@@ -1186,6 +1223,9 @@ class CrackTracker:
                     score = poly_data.get('score', 0.0)
 
                     all_polygons.append(polygon_coords)
+                    # Collect class string if available
+                    cls = poly_data.get('class') or poly_data.get('class_name')
+                    all_classes.append(cls if cls is not None else 'unknown')
                     total_area += area
                     total_score += score * area
                     total_weight += area
@@ -1208,7 +1248,8 @@ class CrackTracker:
                     polygons=all_polygons,
                     bbox=bbox,
                     score=avg_score,
-                    area=total_area
+                    area=total_area,
+                    polygon_classes=all_classes
                 )
 
                 track_frames.append(track_frame)
@@ -1223,7 +1264,8 @@ class CrackTracker:
             track = CrackTrack(
                 crack_id=crack_id,
                 frames=track_frames,
-                provenance=provenance
+                provenance=provenance,
+                class_label=self.track_class.get(crack_id)
             )
 
             # Save track JSON
@@ -1278,14 +1320,30 @@ class CrackTracker:
                 for frame_obj in frames:
                     fid = int(frame_obj.get("frame_id"))
                     polys = frame_obj.get("polygons", [])
-                    frame_map[fid] = [{ 'polygon': p } for p in polys]
+                    classes = frame_obj.get("polygon_classes", [])
+                    items = []
+                    for idx, p in enumerate(polys):
+                        item = { 'polygon': p }
+                        if idx < len(classes):
+                            item['class'] = classes[idx]
+                        items.append(item)
+                    frame_map[fid] = items
             elif isinstance(frames, dict):
-                for fid_str, polys in frames.items():
+                for fid_str, value in frames.items():
                     try:
                         fid = int(fid_str)
                     except Exception:
                         continue
-                    frame_map[fid] = [{ 'polygon': p } for p in polys]
+                    # value may be list of polygons or list of dicts with 'polygon'
+                    items = []
+                    if isinstance(value, list) and value and isinstance(value[0], dict) and 'polygon' in value[0]:
+                        # Already dict items, pass through
+                        for obj in value:
+                            items.append({'polygon': obj.get('polygon'), 'class': obj.get('class') or obj.get('class_name')})
+                    else:
+                        # Assume list of polygons
+                        items = [{ 'polygon': p } for p in (value or [])]
+                    frame_map[fid] = items
 
             if frame_map:
                 self.tracks[crack_id] = frame_map

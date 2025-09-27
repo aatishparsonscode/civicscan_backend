@@ -5,13 +5,13 @@ import os
 import logging
 import asyncio
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 import uuid
 import shutil
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
@@ -25,10 +25,21 @@ from phase3_5_dense_flow import process_all_frames_dense_flow
 from phase4_tracking import track_cracks_across_frames, CrackTracker
 from phase5_track_merging import merge_fragmented_tracks
 from phase6_best_frame import select_best_frames
+from phase6_5_arbitration import arbitrate_best_frames
 from phase7_best_video import make_best_frames_video
+# from phase8_crack_measurement import measure_cracks_orientation  # TODO: Implement this module
 from utils import create_output_directories
 import json
 import glob
+import numpy as np
+import cv2
+import tempfile
+import sys
+from io import BytesIO
+from PIL import Image
+import base64
+
+
 
 # Configure logging
 logging.basicConfig(
@@ -43,6 +54,26 @@ app = FastAPI(
     description="Computer vision pipeline for crack detection and tracking in infrastructure",
     version="1.0.0"
 )
+
+# --- YOLOP lane model (lazy-loaded) ---
+LANE_MODEL = None
+
+def get_lane_model():
+    """Load and cache the YOLOP lane detection model."""
+    global LANE_MODEL
+    if LANE_MODEL is None:
+        try:
+            base_dir = Path(__file__).resolve().parent
+            # Ensure local app_root_3 is importable
+            if str(base_dir) not in sys.path:
+                sys.path.append(str(base_dir))
+            from yolop_model import load_yolop_model  # noqa: E402
+            LANE_MODEL = load_yolop_model(device='cpu')
+            logger.info("YOLOP lane model loaded (device=cpu)")
+        except Exception as e:
+            logger.error(f"Failed to load YOLOP lane model: {e}")
+            raise
+    return LANE_MODEL
 
 # Ensure existing jobs are discovered on startup even if lifespan is not wired
 @app.on_event("startup")
@@ -69,6 +100,15 @@ processing_jobs: Dict[str, Dict[str, Any]] = {}
 
 # Default model path (updated per user's request)
 DEFAULT_MODEL_PATH = "best-16-500-epoch.pt"
+
+
+from coordinate_overlay_service import (
+    process_coordinate_overlay,
+    process_coordinate_overlay_from_H,
+    parse_homography_line,
+    save_homography_only,
+    ensure_job_dir,
+)
 
 
 def update_job_phase(job_id: str, phase: str, results: Optional[Dict[str, Any]] = None) -> None:
@@ -273,11 +313,11 @@ class ProcessingStatus(BaseModel):
 class PipelineConfig(BaseModel):
     model_path: Optional[str] = DEFAULT_MODEL_PATH
     run_all_phases: bool = True
-    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase7"]
+    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8"]
     frame_start: Optional[int] = 1  # Frame number to start from (1-indexed)
     max_frames: Optional[int] = None  # Maximum number of frames to process
     # New: start at a specific phase and run all following phases (overrides phases_to_run)
-    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5","phase6","phase7"
+    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5","phase6","phase6_5","phase7","phase8"
 
 
 class VideoMetadata(BaseModel):
@@ -302,7 +342,9 @@ async def root():
             "Phase 4: Cross-frame Crack Tracking",
             "Phase 5: Track Merging",
             "Phase 6: Best Frame Selection",
-            "Phase 7: Best-Frames Video"
+            "Phase 6.5: Cross-class Arbitration (optional)",
+            "Phase 7: Best-Frames Video",
+            "Phase 8: Pavement Trimming"
         ]
     }
 
@@ -383,32 +425,238 @@ async def upload_video(file: UploadFile = File(...)):
     return {"job_id": job_id, "status": "uploaded", "message": "Video uploaded successfully"}
 
 
-@app.get("/video-metadata/{job_id}", response_model=VideoMetadata)
-async def get_video_metadata_endpoint(job_id: str):
+@app.post("/lane-overlay")
+async def lane_overlay(
+    file: UploadFile = File(...),
+    include_drivable: bool = False,
+    lane_alpha: float = 1.0,
+    drivable_alpha: float = 0.0
+):
     """
-    Get metadata for uploaded video.
+    Generate a lane-line overlay image using the YOLOP model.
 
     Args:
-        job_id: Job identifier
+        file: Image file upload
+        include_drivable: Include drivable area overlay if True
+        lane_alpha: Opacity for lane lines (0.0–1.0)
+        drivable_alpha: Opacity for drivable area (0.0–1.0)
 
     Returns:
-        Video metadata
+        PNG image with overlay
     """
-    if job_id not in processing_jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+    try:
+        contents = await file.read()
+        # Open as PIL to preserve RGB order so internal preprocessing is correct
+        image = Image.open(BytesIO(contents)).convert("RGB")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
 
-    job = processing_jobs[job_id]
-    video_path = job.get("video_path")
-
-    if not video_path or not os.path.exists(video_path):
-        raise HTTPException(status_code=404, detail="Video file not found")
+    # Load model lazily
+    try:
+        model = get_lane_model()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load lane model: {str(e)}")
 
     try:
-        metadata = get_video_metadata(video_path)
-        return VideoMetadata(**metadata)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get video metadata: {str(e)}")
+        # Only include drivable overlay if requested
+        effective_drivable_alpha = drivable_alpha if include_drivable else 0.0
+        overlay = model.create_overlay(
+            image,
+            lane_color=(0, 255, 0),
+            drivable_color=(255, 0, 0),
+            lane_alpha=float(lane_alpha),
+            drivable_alpha=float(effective_drivable_alpha)
+        )
 
+        # Encode as PNG
+        buffer = BytesIO()
+        Image.fromarray(overlay).save(buffer, format="PNG")
+        buffer.seek(0)
+        return StreamingResponse(buffer, media_type="image/png")
+    except Exception as e:
+        logger.error(f"Lane overlay failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Lane overlay failed: {str(e)}")
+
+
+@app.post("/jobs/{job_id}/overlay/coordinate-system")
+async def coordinate_system_overlay(
+    job_id: str,
+    file: UploadFile = File(..., description="Input image file (JPG/PNG) for overlay"),
+    corners: Optional[str] = Form(None, description="JSON string of 4 image-space corners [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] in any order; orientation auto-resolved", example='[[123,456],[987,450],[1002,820],[112,830]]'),
+    homography: Optional[str] = Form(None, description="Optional world→image homography (row-major 3x3) as JSON list of 9 or 3x3 nested list; if provided, corners are ignored", example='[-0.9,-0.08,2018,0.30,-0.16,1780,0.00012,0.000091,1.0]'),
+    world_width: float = Form(..., description="One physical dimension of the rectangle (assigned automatically for corners; used as world extent with homography)", example=1.20),
+    world_height: float = Form(..., description="The other physical dimension (assigned automatically for corners; used as world extent with homography)", example=1.68),
+    grid_spacing: float = Form(..., description="Spacing between grid lines (same units as the dimensions)", example=0.10),
+    units: str = Form("m", description="Units label used for display and metadata", example="m"),
+    return_type: str = Form("image", description="Response type: image|json|both", example="image"),
+):
+    """
+    Create a coordinate-system overlay aligned to a quadrilateral, save under the job, and return overlay and metadata.
+
+    Example curl (corners):
+    curl -X POST "http://localhost:8000/jobs/123e4567-e89b-12d3-a456-426614174000/overlay/coordinate-system" \
+         -F "file=@lane_model_2/YOLOP/road.jpg" \
+         -F 'corners=[[123,456],[987,450],[1002,820],[112,830]]' \
+         -F "world_width=1.20" -F "world_height=1.68" -F "grid_spacing=0.10" \
+         -F "units=m" \
+         -F "return_type=image" --output overlay.png
+    Example curl (homography):
+    curl -X POST "http://localhost:8000/jobs/123e4567-e89b-12d3-a456-426614174000/overlay/coordinate-system" \
+         -F "file=@lane_model_2/YOLOP/road.jpg" \
+         -F 'homography=[-0.9,-0.08,2018,0.30,-0.16,1780,0.00012,0.000091,1.0]' \
+         -F "world_width=210" -F "world_height=297" -F "grid_spacing=10" -F "units=mm" \
+         -F "return_type=image" --output overlay.png
+    """
+    # Ensure job dir exists
+    ensure_job_dir(job_id)
+
+    # Read image
+    try:
+        contents = await file.read()
+        image = Image.open(BytesIO(contents)).convert("RGB")
+        img_rgb = np.array(image)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image: {str(e)}")
+
+    # Parse input mode (homography or corners)
+    H = None
+    img_corners = None
+    if homography:
+        try:
+            H_json = json.loads(homography)
+            if isinstance(H_json, list) and len(H_json) == 9:
+                H = np.array(H_json, dtype=np.float64).reshape(3, 3)
+            elif isinstance(H_json, list) and len(H_json) == 3 and all(isinstance(row, list) and len(row) == 3 for row in H_json):
+                H = np.array(H_json, dtype=np.float64)
+            else:
+                raise ValueError("homography must be 9 elements or 3x3 nested list")
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid homography: {str(e)}")
+    elif corners:
+        try:
+            cdata = json.loads(corners)
+            if not (isinstance(cdata, list) and len(cdata) == 4 and all(len(p) == 2 for p in cdata)):
+                raise ValueError("corners must be 4 [x,y] points")
+            img_corners = np.array(cdata, dtype=np.float32)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid corners: {str(e)}")
+    else:
+        raise HTTPException(status_code=400, detail="Provide either 'homography' or 'corners'")
+
+    # Validate sizes
+    if world_width <= 0 or world_height <= 0:
+        raise HTTPException(status_code=400, detail="world_width and world_height must be > 0")
+    if grid_spacing <= 0:
+        raise HTTPException(status_code=400, detail="grid_spacing must be > 0")
+    # Delegate to service for orientation, homography, drawing, and saving
+    try:
+        if H is not None:
+            overlay_rgb, saved_meta = process_coordinate_overlay_from_H(
+                job_id,
+                img_rgb,
+                H,
+                float(world_width),
+                float(world_height),
+                float(grid_spacing),
+                units,
+            )
+        else:
+            overlay_rgb, saved_meta = process_coordinate_overlay(
+                job_id,
+                img_rgb,
+                img_corners.astype(np.float32),
+                float(world_width),
+                float(world_height),
+                float(grid_spacing),
+                units,
+            )
+    except Exception as e:
+        logger.exception("Failed to draw coordinate overlay")
+        raise HTTPException(status_code=500, detail=f"Failed to draw overlay: {str(e)}")
+
+    # Build responses
+    if return_type == "json":
+        return JSONResponse(content=saved_meta)
+    elif return_type == "both":
+        buf = BytesIO()
+        Image.fromarray(overlay_rgb).save(buf, format="PNG")
+        overlay_b64 = base64.b64encode(buf.getvalue()).decode('ascii')
+        merged = saved_meta.copy()
+        merged["overlay_png_b64"] = overlay_b64
+        return JSONResponse(content=merged)
+    else:
+        # Return image/png by default
+        buffer = BytesIO()
+        Image.fromarray(overlay_rgb).save(buffer, format="PNG")
+        buffer.seek(0)
+        return StreamingResponse(buffer, media_type="image/png")
+
+
+@app.get("/jobs/{job_id}/coordinate-system")
+async def get_coordinate_system(job_id: str):
+    """Return the latest saved coordinate-system calibration metadata for a job."""
+    calib_dir = os.path.join("jobs", job_id, "calibration")
+    latest = os.path.join(calib_dir, "latest.json")
+    if not os.path.exists(latest):
+        raise HTTPException(status_code=404, detail="No coordinate system saved for this job")
+    try:
+        with open(latest, "r") as f:
+            data = json.load(f)
+        return JSONResponse(content=data)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load calibration: {str(e)}")
+
+
+@app.get("/jobs/{job_id}/coordinate-system/overlay")
+async def get_coordinate_system_overlay(job_id: str):
+    """Return the latest saved coordinate-system overlay image for a job."""
+    calib_dir = os.path.join("jobs", job_id, "calibration")
+    latest = os.path.join(calib_dir, "latest.json")
+    if not os.path.exists(latest):
+        raise HTTPException(status_code=404, detail="No coordinate system saved for this job")
+    try:
+        with open(latest, "r") as f:
+            data = json.load(f)
+        overlay_path = data.get("overlay_path")
+        if not overlay_path or not os.path.exists(overlay_path):
+            raise HTTPException(status_code=404, detail="Overlay image not found")
+        return FileResponse(overlay_path, media_type="image/png")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load overlay: {str(e)}")
+
+
+@app.post("/jobs/{job_id}/homography")
+async def save_homography(
+    job_id: str,
+    homography_line: str = Form(..., description="Comma or whitespace-separated 9 numbers (row-major 3x3). Example: '1.481133, -0.059430, 1641.000000, 0.209139, 0.019083, 1734.000000, 0.000170, -0.000164, 1.000000'"),
+    include_inverse: bool = Form(False, description="If true, compute and store the inverse in the JSON output"),
+    normalize: bool = Form(True, description="If true, normalize H so H[2,2]=1 when possible"),
+):
+    """
+    Save a provided homography matrix for a job in both .txt (one-line) and .json formats.
+
+    This does not generate an overlay or update latest.json; it simply persists the matrix under the job
+    so it can be reused later.
+
+    Example:
+    curl -X POST "http://localhost:8000/jobs/<job_id>/homography" \
+         -F "homography_line=1.481133, -0.059430, 1641.000000, 0.209139, 0.019083, 1734.000000, 0.000170, -0.000164, 1.000000" \
+         -F "include_inverse=false" -F "normalize=true"
+    """
+    ensure_job_dir(job_id)
+    try:
+        H = parse_homography_line(homography_line)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid homography_line: {str(e)}")
+
+    try:
+        payload = save_homography_only(job_id, H, include_inverse=bool(include_inverse), normalize=bool(normalize))
+        return JSONResponse(content=payload)
+    except Exception as e:
+        logger.exception("Failed to save homography")
+        raise HTTPException(status_code=500, detail=f"Failed to save homography: {str(e)}")
 
 @app.post("/process/{job_id}")
 async def start_processing(
@@ -483,7 +731,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
             # Build the phase execution plan
             phases_order = [
                 "phase0", "phase1", "phase2",
-                "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase7"
+                "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8"
             ]
             if config.start_phase:
                 try:
@@ -657,6 +905,23 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 update_job_phase(job_id, "phase6", phase6_results)
                 logger.info(f"Job {job_id}: Phase 6 complete - Best frames saved to phase6_best_frames")
 
+            # Phase 6.5: Cross-class arbitration on best frames (optional)
+            if should_run("phase6_5"):
+                try:
+                    arb_results = arbitrate_best_frames(
+                        phase6_dir="phase6_best_frames",
+                        tracks_dir="tracks_post_merge_2" if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2") else "tracks_post_merge",
+                        frames_dir="video_frames",
+                        output_dir="phase6_arbitrated_frames"
+                    )
+                    if isinstance(arb_results, dict) and arb_results.get("arbitration") == "disabled":
+                        logger.info("Job %s: Phase 6.5 arbitration disabled by config", job_id)
+                    else:
+                        job.setdefault("results", {})["phase6_5"] = arb_results
+                        logger.info("Job %s: Phase 6.5 arbitration complete: %s", job_id, arb_results)
+                except Exception as e:
+                    logger.warning("Job %s: Phase 6.5 arbitration failed: %s", job_id, e)
+
             # Phase 7: Best-Frames Video (slow motion)
             if should_run("phase7"):
                 logger.info(f"Job {job_id}: Starting Phase 7 - Best-Frames Video")
@@ -667,6 +932,17 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 )
                 update_job_phase(job_id, "phase7", phase7_results)
                 logger.info(f"Job {job_id}: Phase 7 complete - Video at {phase7_results.get('video_path')}")
+
+            # Phase 8: Crack Measurement (orientation/type) - TODO: Implement phase8_crack_measurement module
+            # if should_run("phase8"):
+            #     logger.info(f"Job {job_id}: Starting Phase 8 - Crack Measurement")
+            #     phase8_results = measure_cracks_orientation(
+            #         phase6_5_dir="phase6_arbitrated_frames",
+            #         frames_dir="video_frames",
+            #         output_dir="phase8_crack_measurement"
+            #     )
+            #     update_job_phase(job_id, "phase8", phase8_results)
+            #     logger.info(f"Job {job_id}: Phase 8 complete - {phase8_results.get('tracks_processed', 0)} tracks processed")
 
             # Mark as completed
             job["status"] = "completed"

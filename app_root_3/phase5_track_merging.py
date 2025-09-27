@@ -22,7 +22,8 @@ from config import (
     # Second pass projection-based merging
     ENABLE_GLOBAL_PROJECTION_MERGE, MAX_AGGREGATION_SPAN,
     OCCUPANCY_DECAY_ALPHA, MIN_GLOBAL_IOU, MIN_GLOBAL_COVERAGE,
-    PROJECTION_VIZ
+    PROJECTION_VIZ,
+    PHASE5_CLASS_POLICY
 )
 from schemas import load_json, save_json, CrackTrack
 from phase4_tracking import CrackTracker
@@ -141,11 +142,7 @@ class TrackMerger:
                 dot = kp_dx * flow_dx + kp_dy * flow_dy
                 kp_mag = (kp_dx ** 2 + kp_dy ** 2) ** 0.5
                 flow_mag = (flow_dx ** 2 + flow_dy ** 2) ** 0.5
-                if kp_mag > 1e-3 and flow_mag > 1e-3 and dot < 0:
-                    flow_adj = flow_arr.copy()
-                    flow_adj *= -1.0
-                    dense_flow_data = {**dense_flow_data, 'flow_array': flow_adj}
-                    logger.info(f"[Phase5][FLOW][GUARD] Inverted flow for {src_f}→{dst_f} (kp_med=({kp_dx:.2f},{kp_dy:.2f}), flow_med=({flow_dx:.2f},{flow_dy:.2f}))")
+                # Flow inversion guard removed to preserve correct motion for independently moving objects
         except Exception as e:
             logger.debug(f"[Phase5][FLOW][GUARD] Direction check failed {src_f}→{dst_f}: {e}")
 
@@ -495,6 +492,17 @@ class TrackMerger:
         # Evaluate candidates
         scored = []
         for a_id, b_id in candidates:
+            # Class gating before heavy work
+            class_a = self.get_track_class_label(tracks[a_id])
+            class_b = self.get_track_class_label(tracks[b_id])
+            if PHASE5_CLASS_POLICY == 'strict':
+                if (class_a == 'unknown') or (class_b == 'unknown') or (class_a != class_b):
+                    logger.debug(f"[Phase5][2nd][CLASS] Skip A={a_id}({class_a}) B={b_id}({class_b})")
+                    continue
+            elif PHASE5_CLASS_POLICY == 'allow_unknown':
+                if not (class_a == class_b or class_a == 'unknown' or class_b == 'unknown'):
+                    logger.debug(f"[Phase5][2nd][CLASS] Skip A={a_id}({class_a}) B={b_id}({class_b})")
+                    continue
             frames_a = self._list_track_frame_ids(tracks[a_id])
             frames_b = self._list_track_frame_ids(tracks[b_id])
             ref = self._compute_reference_frame(frames_a, frames_b)
@@ -559,12 +567,16 @@ class TrackMerger:
             self.execute_merge(tracks, target, source, output_tracks_dir2)
 
             if MERGE_PROVENANCE_LOGGING:
+                class_a = self.get_track_class_label(tracks[target]) if target in tracks else 'unknown'
+                class_b = self.get_track_class_label(tracks[source]) if source in tracks else 'unknown'
                 self.merge_statistics['merge_history'][-1].update({
                     'merge_type': 'global_projection',
                     'ref_frame': s['ref'],
                     'iou': s['iou'],
                     'coverageA': s['covA'],
-                    'coverageB': s['covB']
+                    'coverageB': s['covB'],
+                    'class_a': class_a,
+                    'class_b': class_b
                 })
 
             logger.info(f"[Phase5][2nd] ✓ MERGED tracks {target}←{source} via global projection: IoU {s['iou']:.3f} covA {s['covA']:.3f} covB {s['covB']:.3f}")
@@ -607,6 +619,35 @@ class TrackMerger:
 
         logger.info(f"[Phase5][DATA] Loaded {len(tracks)} existing tracks")
         return tracks
+
+    def get_track_class_label(self, track_data: Dict) -> str:
+        # Prefer explicit class_label
+        cls = track_data.get('class_label') or track_data.get('class')
+        if cls:
+            return cls
+        # Majority vote fallback from per-frame classes
+        frames = track_data.get('frames', {})
+        counts = {}
+        if isinstance(frames, list):
+            for fobj in frames:
+                for c in fobj.get('polygon_classes', []) or []:
+                    if c is None:
+                        continue
+                    counts[c] = counts.get(c, 0) + 1
+        elif isinstance(frames, dict):
+            for _, entry in frames.items():
+                if isinstance(entry, list) and entry and isinstance(entry[0], dict) and 'class' in entry[0]:
+                    for obj in entry:
+                        c = obj.get('class') or obj.get('class_name')
+                        if c is None:
+                            continue
+                        counts[c] = counts.get(c, 0) + 1
+        if counts:
+            filtered = {k: v for k, v in counts.items() if k != 'unknown'}
+            if filtered:
+                return max(filtered.items(), key=lambda kv: kv[1])[0]
+            return max(counts.items(), key=lambda kv: kv[1])[0]
+        return 'unknown'
 
     def get_track_frame_range(self, track_data: Dict) -> Tuple[int, int]:
         """
@@ -862,6 +903,18 @@ class TrackMerger:
                 track_a = tracks[track_a_id]
                 track_b = tracks[track_b_id]
 
+                # Class gating
+                class_a = self.get_track_class_label(track_a)
+                class_b = self.get_track_class_label(track_b)
+                if PHASE5_CLASS_POLICY == 'strict':
+                    if (class_a == 'unknown') or (class_b == 'unknown') or (class_a != class_b):
+                        logger.debug(f"[Phase5][CLASS] Skip pair {track_a_id}-{track_b_id} (A:{class_a}, B:{class_b})")
+                        continue
+                elif PHASE5_CLASS_POLICY == 'allow_unknown':
+                    if not (class_a == class_b or class_a == 'unknown' or class_b == 'unknown'):
+                        logger.debug(f"[Phase5][CLASS] Skip pair {track_a_id}-{track_b_id} (A:{class_a}, B:{class_b})")
+                        continue
+
                 a_start, a_end = self.get_track_frame_range(track_a)
                 b_start, b_end = self.get_track_frame_range(track_b)
 
@@ -1091,19 +1144,11 @@ class TrackMerger:
                             flow_dx = float(np.median(flow_arr[nz_mask, 0]))
                             flow_dy = float(np.median(flow_arr[nz_mask, 1]))
 
-                    # If both medians are available and indicate opposite direction, invert flow
+                    # Flow inversion guard removed to preserve correct motion for independently moving objects
                     if (kp_dx is not None and kp_dy is not None and flow_dx is not None and flow_dy is not None):
                         dot = kp_dx * flow_dx + kp_dy * flow_dy
                         kp_mag = (kp_dx ** 2 + kp_dy ** 2) ** 0.5
                         flow_mag = (flow_dx ** 2 + flow_dy ** 2) ** 0.5
-                        if kp_mag > 1e-3 and flow_mag > 1e-3 and dot < 0:
-                            flow_adj = flow_arr.copy()
-                            flow_adj *= -1.0
-                            dense_flow_data = {
-                                **dense_flow_data,
-                                'flow_array': flow_adj
-                            }
-                            logger.info(f"[Phase5][FLOW][GUARD] Inverted flow for {src_f}→{dst_f} (kp_med=({kp_dx:.2f},{kp_dy:.2f}), flow_med=({flow_dx:.2f},{flow_dy:.2f}))")
                 except Exception as e:
                     logger.debug(f"[Phase5][FLOW][GUARD] Direction sanity check failed for {src_f}→{dst_f}: {e}")
 
@@ -2062,6 +2107,10 @@ class TrackMerger:
 
                     # Store detailed merge information
                     if MERGE_PROVENANCE_LOGGING:
+                        # Attach class labels for auditing
+                        class_a = self.get_track_class_label(original_track_a)
+                        class_b = self.get_track_class_label(original_track_b)
+                        merge_metadata.update({'class_a': class_a, 'class_b': class_b})
                         self.merge_statistics['merge_history'][-1].update(merge_metadata)
 
             if merges_this_pass == 0:
@@ -2125,6 +2174,33 @@ class TrackMerger:
             if spatial_merges:
                 pairs = ", ".join([f"{m.get('target_track')}←{m.get('source_track')}" for m in spatial_merges])
                 logger.info(f"[Phase5]   Spatial-continuity merges: {pairs}")
+
+            # Class distribution summary for merged pairs
+            class_counts = {}
+            mismatch_pairs = []
+            unknown_pairs = 0
+            for m in self.merge_statistics['merge_history']:
+                ca = m.get('class_a', 'unknown')
+                cb = m.get('class_b', 'unknown')
+                if ca == 'unknown' or cb == 'unknown':
+                    unknown_pairs += 1
+                if ca != cb:
+                    mismatch_pairs.append((m.get('target_track'), ca, m.get('source_track'), cb))
+                # Count by agreed class when equal
+                if ca == cb:
+                    class_counts[ca] = class_counts.get(ca, 0) + 1
+
+            if class_counts:
+                dist = ", ".join([f"{k}:{v}" for k, v in sorted(class_counts.items(), key=lambda kv: (-kv[1], kv[0]))])
+                logger.info(f"[Phase5]   Merge classes: {dist} (unknown_pairs={unknown_pairs})")
+            else:
+                logger.info(f"[Phase5]   Merge classes: none (unknown_pairs={unknown_pairs})")
+
+            if mismatch_pairs:
+                logger.warning(f"[Phase5][CLASS] Mismatch merges (policy may allow unknown): {len(mismatch_pairs)}")
+                # Log first few examples
+                preview = ", ".join([f"{t}({ca})←{s}({cb})" for (t, ca, s, cb) in mismatch_pairs[:5]])
+                logger.warning(f"[Phase5][CLASS]   Examples: {preview}")
 
         # Log final track summary
         logger.info(f"[Phase5] Final track summary:")

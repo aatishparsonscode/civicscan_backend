@@ -37,7 +37,7 @@ def clean_frame_polygons(image_size: Tuple[int, int], raw_detections: List[Dict]
         Tuple of (cleaned_detections, discarded_detections)
     """
     H, W = image_size
-    masks_and_origins = []  # [(mask, [source_ids])]
+    masks_and_origins = []  # [(mask, [source_ids], class_label)]
     discarded = []
 
     logger.info(f"Cleaning {len(raw_detections)} raw detections")
@@ -74,57 +74,73 @@ def clean_frame_polygons(image_size: Tuple[int, int], raw_detections: List[Dict]
         # Get connected components
         for label, component_mask in connected_components(cleaned_mask):
             if component_mask.sum() > 0:
-                masks_and_origins.append((component_mask, [det['id']]))
+                # Keep class label from raw detection
+                masks_and_origins.append((component_mask, [det['id']], det.get('class', 'unknown')))
 
     logger.info(f"After morphological processing: {len(masks_and_origins)} components")
 
     # Step 2: Convert masks back to polygons and compute areas
-    polygon_data = []  # [(polygon, area, source_ids)]
-    for mask, source_ids in masks_and_origins:
+    polygon_data = []  # [(polygon, area, source_ids, class_label)]
+    for mask, source_ids, class_label in masks_and_origins:
         polygon, area = mask_to_polygon_area(mask)
         if polygon and area > 0:
-            polygon_data.append((polygon, area, source_ids))
+            polygon_data.append((polygon, area, source_ids, class_label))
 
     if not polygon_data:
         logger.info("No valid polygons after mask processing")
         return [], discarded
 
-    # Step 3: Filter by minimum area (relative to largest polygon in frame)
-    areas = [area for _, area, _ in polygon_data]
-    max_area = max(areas)
-    min_area_threshold = MIN_AREA_FRAC_LARGEST * max_area
+    # Step 3: Filter by minimum area per-class (relative to largest polygon within that class)
+    filtered_polygons = []  # [(polygon, area, source_ids, class_label)]
+    # Group areas by class
+    class_groups: Dict[str, List[Tuple[List[Tuple[float, float]], float, List[str], str]]] = {}
+    for polygon, area, source_ids, class_label in polygon_data:
+        class_groups.setdefault(class_label, []).append((polygon, area, source_ids, class_label))
 
-    filtered_polygons = []
-    for polygon, area, source_ids in polygon_data:
-        if area >= min_area_threshold:
-            filtered_polygons.append((polygon, area, source_ids))
-        else:
-            for source_id in source_ids:
-                discarded.append(DiscardedDetection(
-                    reason="small_area",
-                    raw_id=source_id
-                ))
+    total_kept = 0
+    for cls, items in class_groups.items():
+        cls_areas = [it[1] for it in items]
+        cls_max_area = max(cls_areas) if cls_areas else 0.0
+        cls_min_area_threshold = MIN_AREA_FRAC_LARGEST * cls_max_area if cls_max_area > 0 else 0.0
+        for polygon, area, source_ids, class_label in items:
+            if area >= cls_min_area_threshold:
+                filtered_polygons.append((polygon, area, source_ids, class_label))
+                total_kept += 1
+            else:
+                for source_id in source_ids:
+                    discarded.append(DiscardedDetection(
+                        reason="small_area",
+                        raw_id=source_id
+                    ))
 
-    logger.info(f"After area filtering: {len(filtered_polygons)} polygons (min area: {min_area_threshold:.1f})")
+    logger.info(f"After per-class area filtering: {total_kept} polygons kept across {len(class_groups)} classes")
 
     if not filtered_polygons:
         return [], discarded
 
-    # Step 4: Merge touching/overlapping polygons
-    polygons_for_merge = [poly for poly, _, _ in filtered_polygons]
-    merged_shapely_polygons = merge_touching_polygons(polygons_for_merge, image_size)
+    # Step 4: Merge touching/overlapping polygons per-class (do NOT merge across classes)
+    merged_polys_with_class: List[Tuple[Polygon, str]] = []
+    # Group by class
+    merge_groups: Dict[str, List[List[Tuple[float, float]]]] = {}
+    for poly_coords, _, _, class_label in filtered_polygons:
+        merge_groups.setdefault(class_label, []).append(poly_coords)
 
-    logger.info(f"After merging: {len(merged_shapely_polygons)} polygons")
+    for cls, poly_list in merge_groups.items():
+        merged = merge_touching_polygons(poly_list, image_size)
+        for m in merged:
+            merged_polys_with_class.append((m, cls))
+
+    logger.info(f"After per-class merging: {len(merged_polys_with_class)} polygons")
 
     # Step 5: Filter by minimum frame area (1% of total frame)
     total_frame_area = H * W
     min_frame_area_threshold = MIN_AREA_FRAC_FRAME * total_frame_area
 
-    frame_area_filtered = []
-    for i, shapely_poly in enumerate(merged_shapely_polygons):
+    frame_area_filtered: List[Tuple[Polygon, str]] = []
+    for i, (shapely_poly, class_label) in enumerate(merged_polys_with_class):
         area = float(shapely_poly.area)
         if area >= min_frame_area_threshold:
-            frame_area_filtered.append(shapely_poly)
+            frame_area_filtered.append((shapely_poly, class_label))
         else:
             discarded.append(DiscardedDetection(
                 reason="small_frame_area",
@@ -148,7 +164,7 @@ def clean_frame_polygons(image_size: Tuple[int, int], raw_detections: List[Dict]
 
     # Step 6: Apply top-fraction discard rule
     final_detections = []
-    for i, shapely_poly in enumerate(frame_area_filtered):
+    for i, (shapely_poly, class_label) in enumerate(frame_area_filtered):
         # Convert back to coordinate list
         if hasattr(shapely_poly, 'exterior'):
             polygon_coords = list(shapely_poly.exterior.coords)[:-1]  # Remove duplicate last point
@@ -176,31 +192,12 @@ def clean_frame_polygons(image_size: Tuple[int, int], raw_detections: List[Dict]
         # Collect source IDs (approximate for merged polygons)
         source_ids = [f"component-{i}"]  # Simplified for merged components
 
-        # Assign class by overlapping raw detection polygons (weighted by intersection area)
-        class_weights: Dict[str, float] = {}
-        try:
-            for sp, cls, rid in raw_shapely:
-                inter = shapely_poly.intersection(sp)
-                inter_area = float(inter.area) if not inter.is_empty else 0.0
-                if inter_area > 0:
-                    class_weights[cls] = class_weights.get(cls, 0.0) + inter_area
-        except Exception:
-            pass
-        if class_weights:
-            assigned_class = max(class_weights.items(), key=lambda kv: kv[1])[0]
-        else:
-            # Fallback: majority class among raw detections in this frame
-            counts: Dict[str, int] = {}
-            for _, cls, _ in raw_shapely:
-                counts[cls] = counts.get(cls, 0) + 1
-            assigned_class = max(counts, key=counts.get) if counts else 'unknown'
-
         # Create cleaned detection
         cleaned_det = CleanedDetection(
             id=generate_uuid(),
             from_raw_ids=source_ids,
             score=estimated_score,
-            class_name=assigned_class,
+            class_name=class_label,
             bbox=bbox,
             polygon=polygon_coords,
             area=area
@@ -262,7 +259,8 @@ def process_frame_cleanup(frame_id: int, raw_detections_dir: str = "raw_detectio
                 polygon_data.append({
                     'id': det.id,
                     'polygon': det.polygon,
-                    'score': det.score
+                    'score': det.score,
+                    'class': getattr(det, 'class_name', 'unknown')
                 })
 
             overlay_image = draw_polygon_overlay(image, polygon_data)

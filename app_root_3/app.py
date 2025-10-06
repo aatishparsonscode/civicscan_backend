@@ -353,8 +353,22 @@ async def root():
     }
 
 
+def _validate_calibration_payload(payload: Any) -> int:
+    """Validate minimal calibration schema. Returns paper count or raises ValueError."""
+    if not isinstance(payload, dict):
+        raise ValueError("calibration must be a JSON object")
+    papers = payload.get("papers")
+    if not isinstance(papers, list):
+        raise ValueError("calibration.papers must be a list")
+    return len(papers)
+
+
 @app.post("/upload-video", response_model=Dict[str, str])
-async def upload_video(file: UploadFile = File(...)):
+async def upload_video(
+    file: UploadFile = File(...),
+    calibration_file: UploadFile = File(None),
+    calibration_json: Optional[str] = Form(None),
+):
     """
     Upload a video file for processing.
 
@@ -412,12 +426,44 @@ async def upload_video(file: UploadFile = File(...)):
         )
     cap.release()
 
+    # Optionally save calibration JSON into calibration/papers.json
+    calib_saved = False
+    calib_dir = os.path.join(job_dir, "calibration")
+    os.makedirs(calib_dir, exist_ok=True)
+    try:
+        calib_payload: Optional[Dict[str, Any]] = None
+        if calibration_file is not None:
+            try:
+                raw = await calibration_file.read()
+                calib_payload = json.loads(raw.decode("utf-8"))
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"Invalid calibration_file JSON: {e}")
+        elif calibration_json is not None:
+            try:
+                calib_payload = json.loads(calibration_json)
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=400, detail=f"Invalid calibration_json: {e}")
+
+        if calib_payload is not None:
+            paper_count = _validate_calibration_payload(calib_payload)
+            out_path = os.path.join(calib_dir, "papers.json")
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(calib_payload, f, indent=2)
+            calib_saved = True
+    except HTTPException:
+        # surface validation errors as-is
+        raise
+    except Exception as e:  # noqa: BLE001
+        # Non-fatal: keep the job; client can upload calibration later
+        logger.warning("Failed to save calibration for job %s: %s", job_id, e)
+
     # Initialize job status
     job_data = {
         "status": "uploaded",
         "video_path": video_path,
         "job_dir": job_dir,
-        "created_at": asyncio.get_event_loop().time()
+        "created_at": asyncio.get_event_loop().time(),
+        "has_calibration": bool(calib_saved),
     }
     processing_jobs[job_id] = job_data
 

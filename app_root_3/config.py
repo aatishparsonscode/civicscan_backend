@@ -216,28 +216,78 @@ ARBITRATION_MAX_BEST_FRAME_GAP = 30        # Only arbitrate if |fA - fB| <= 30
 ARBITRATION_MIN_OVERLAP_PIXELS = 1         # Minimum overlapping pixels to consider a collision
 ARBITRATION_TIE_BREAK = "prefer_pothole"   # Options: "prefer_crack", "prefer_pothole", "larger_area"
 
-# Phase 8: Pavement trimming parameters
-# Phase 8: Multi-Scale Texture Analysis Parameters
-PHASE8_BBOX_PADDING_RATIO = 0.2            # Bounding box padding as fraction of polygon dimensions
-PHASE8_MIN_POLYGON_AREA = 10                # Minimum area for trimmed polygons to keep
-PHASE8_ENABLE_COMPARISON_VIZ = True         # Generate texture class visualizations
+# Phase 8: Crack classification parameters (PCA + ribbon coverage)
+CRACK_CLS_EIGEN_RATIO_THRESH = 4.0          # Min lambda_max / lambda_min to call linear
+CRACK_CLS_LINE_COVERAGE_THRESH = 0.70       # Min polygon area covered by principal-axis ribbon
+CRACK_CLS_LINE_WIDTH_FRAC = 0.0125          # Ribbon width as frac of min(H, W)
+CRACK_CLS_HORIZONTAL_DEG_THRESH = 15.0      # |angle to horizontal| <= thresh -> transverse
+CRACK_CLS_MIN_POLY_AREA = 50                # Ignore tiny polygons (pixels)
+CRACK_CLS_EIGEN_RATIO_STRICT = 8.0          # Stricter ratio for longitudinal gating
+CRACK_CLS_LINE_COVERAGE_STRICT = 0.80       # Stricter coverage for longitudinal gating
+CRACK_CLS_RIBBON_SIGMA = 6.0                # Width multiplier on sqrt(lambda2) (approx 3 sigma each side)
+CRACK_CLS_RIBBON_SIGMA_STRICT = 4.0         # Narrower ribbon for longitudinal gating
+CRACK_CLS_MAX_RESIDUAL_FRAC = 0.20          # Max RMSE(line residual)/line length to still be linear
+CRACK_CLS_MIN_LINE_LENGTH_FRAC = 0.01       # Min line length as frac of min(H,W) for residual normalization
+CRACK_CLS_MIN_ELONGATION = 60.0             # Global minimum PCA ratio (lambda1/lambda2) to be considered linear
 
-# Multi-scale patch extraction
-PHASE8_PATCH_SIZES = [4, 16, 32, 64]        # Patch sizes for multi-scale analysis (micro, small, medium, large)
-PHASE8_PATCH_STRIDE_RATIO = 0.5             # Stride as fraction of patch size (0.5 = 50% overlap)
-PHASE8_MIN_POLYGON_COVERAGE = 0.1           # Minimum polygon coverage for patch inclusion (10%)
+# Phase 8: Verbose visualization controls
+CRACK_CLS_VERBOSE_OVERLAY = True            # Save an additional debug overlay with metrics
+CRACK_CLS_DRAW_RIBBON = True                # Draw the oriented ribbon used for coverage
+CRACK_CLS_DRAW_AXIS = True                  # Draw the principal axis line
+CRACK_CLS_DRAW_METRICS = True               # Draw per-polygon metrics text
+CRACK_CLS_OVERLAY_ALPHA = 0.25              # Alpha for ribbon fill
+CRACK_CLS_AXIS_COLOR = (255, 255, 255)      # White axis
+CRACK_CLS_RIBBON_COLOR = (0, 255, 255)      # Cyan ribbon fill
 
-# Perspective-adaptive scaling
-PHASE8_ENABLE_PERSPECTIVE_SCALING = True    # Enable perspective-adaptive patch sizing
-PHASE8_MIN_PATCH_SIZE = 4                   # Minimum patch size at horizon (far away)
-PHASE8_MAX_PATCH_SIZE = 64                  # Maximum patch size at bottom (close to camera)
-PHASE8_PERSPECTIVE_SCALE_POWER = 1.0        # Scaling curve power (1.0 = linear, >1.0 = more aggressive near bottom)
+# Phase 8: Optional polygon splitting (separate bundled cracks)
+CRACK_SPLIT_ENABLE = True                   # Try to split multi-modal polygons into sub-polygons
+CRACK_SPLIT_MIN_CENTER_GAP_FRAC = 0.15      # Min gap between 1D k-means centers relative to line length
+CRACK_SPLIT_MIN_PART_FRAC = 0.20            # Each child must have at least this fraction of parent area
+CRACK_SPLIT_MAX_SAMPLE_PIXELS = 100000      # Cap the number of sampled pixels from the mask for projection
+CRACK_SPLIT_OVERLAP = True                  # Allow children to overlap after ribbon-based expansion
+CRACK_SPLIT_OVERLAP_POLICY = "keep_both"    # Options: "keep_both", "assign_higher_lambda"
+CRACK_SPLIT_SAVE_CHILD_OVERLAYS = True      # Save per-child overlays when a split is accepted
+CRACK_SPLIT_SUBTRACT_LINEAR = True          # If one child is linear, subtract its mask from the other
+CRACK_SPLIT_MORPH_JOIN = True               # Morphologically close leftover to join fragments
+CRACK_SPLIT_JOIN_KERNEL_PX = 5              # Kernel size in pixels for closing leftover
+CRACK_SPLIT_BRIDGE_JOIN = True              # Connect leftover fragments by thin bridges between nearest points
+CRACK_SPLIT_BRIDGE_WIDTH_PX = 3            # Bridge thickness in pixels
+CRACK_SPLIT_BRIDGE_SAMPLE_STEP = 8          # Sample step along contours when searching closest points
+CRACK_SPLIT_MAX_BRIDGES = 8                 # Max number of bridges to add
 
-# Local Binary Pattern (LBP) parameters
-PHASE8_LBP_POINTS = 8                       # Number of LBP sampling points
-PHASE8_LBP_RADIUS = 1                       # LBP sampling radius in pixels
-PHASE8_LBP_BINS = 32                        # Number of histogram bins per patch scale
+# Phase 8: Width profiling via perpendicular strips (linear cracks only)
+CRACK_STRIP_COUNT = 10                      # Number of strips per polygon
+CRACK_STRIP_THICKNESS_PX = 5                # Thickness along axis to average (px)
+CRACK_STRIP_MAX_LENGTH_PX = 150             # Half-to-half length across the perpendicular (px total length)
+CRACK_STRIP_HIST_BINS = 32                  # Histogram bins per strip
+CRACK_STRIP_USE_CLAHE = False               # Apply CLAHE before sampling profiles
+CRACK_STRIP_DEBUG_COLOR = (0, 255, 0)       # Color for strips on debug overlay (green)
+CRACK_STRIP_WIDTH_COLOR = (0, 0, 255)       # Color for measured width segment (red)
+CRACK_STRIP_OVERLAY_ALPHA = 0.4            # Alpha to blend red width segments with frame
+CRACK_STRIP_MODE = "dense"                  # "random" or "dense"
+CRACK_STRIP_STEP_PX = 1                     # Step along axis in pixels for dense mode
+CRACK_STRIP_MAX_STRIPS = 1000               # Safety cap on number of strips per polygon
+CRACK_STRIP_FILTER_BY_CENTER = False        # Keep only strips centered around s=0
+CRACK_STRIP_REQUIRE_CENTER_CROSS = False    # Require measured width segment to cross center (s=0)
+CRACK_STRIP_CENTER_TOL_PX = 5               # Max allowed offset of segment midpoint from center (pixels)
+CRACK_STRIP_CENTER_TOL_FRAC = 0.10          # Or as fraction of half-strip length
+CRACK_STRIP_DRAW_REJECTED = False           # If True, draw rejected strips with a different color
+CRACK_STRIP_REJECTED_COLOR = (128, 128, 128)# Color for rejected strips
+CRACK_STRIP_MIN_CROSS_FRAC = 0.10          # Min fraction of width segment crossing center to keep
+CRACK_STRIP_REQUIRE_INSIDE = True          # Keep only strips whose measured red segment lies inside polygon
+CRACK_STRIP_INSIDE_STEP_PX = 1             # Sampling step (px) along red segment for inside test
+CRACK_STRIP_KEEP_SINGLE = True             # Keep only one connected red segment per strip
+CRACK_STRIP_BOUNDARY_MARGIN_PX = 2         # Discard segments whose endpoints are within this px of polygon boundary along the strip
+CRACK_STRIP_BOUNDARY_MARGIN_FRAC = 0.02    # Or as fraction of inside span along the strip
+CRACK_STRIP_MIN_AXIS_DIFF_DEG = 20.0       # Discard strips whose direction is within this angle of PCA axis (too parallel)
 
+# Phase 8: Alligator width measurement via distance transform normals
+ALLIGATOR_STRIP_ENABLE = True              # Enable alligator width measurement
+ALLIGATOR_DT_THRESH_FRAC = 0.2             # Keep DT maxima >= this fraction of DT max
+ALLIGATOR_NMS_KERNEL = 5                   # Kernel size for non-maximum suppression (odd)
+ALLIGATOR_MAX_STRIPS = 200                 # Cap on skeleton sample points per polygon
+ALLIGATOR_MIN_SPACING_PX = 5               # Minimum spacing between selected DT maxima
+ALLIGATOR_MIN_GRAD = 0.01                  # Minimum DT gradient magnitude to define a normal
 # Morphological smoothing
 PHASE8_MORPH_KERNEL_SIZE = 3                # Kernel size for morphological operations (open/close)
 PHASE8_SMOOTH_CRACK_MASK = False            # If True, apply morph smoothing to crack mask (off = no smoothing)

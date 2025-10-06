@@ -495,6 +495,7 @@ def draw_polygon_overlay(image: np.ndarray, polygons: List[Dict], colors: List[T
         colors = [(np.random.randint(0, 255), np.random.randint(0, 255), np.random.randint(0, 255))
                  for _ in range(len(polygons))]
 
+    H, W = image.shape[:2]
     for i, polygon_data in enumerate(polygons):
         polygon = polygon_data.get('polygon', [])
         if not polygon:
@@ -512,17 +513,27 @@ def draw_polygon_overlay(image: np.ndarray, polygons: List[Dict], colors: List[T
         overlay[mask > 0] = cv2.addWeighted(overlay, 0.7,
                                           np.full_like(overlay, color), 0.3, 0)[mask > 0]
 
-        # Add text label
+        # Add text label (include class if available) and offset for readability
         if polygon:
-            centroid_x = int(np.mean([p[0] for p in polygon]))
-            centroid_y = int(np.mean([p[1] for p in polygon]))
+            cx = int(np.mean([p[0] for p in polygon]))
+            cy = int(np.mean([p[1] for p in polygon]))
 
             score = polygon_data.get('score', 0.0)
-            label = f"ID:{polygon_data.get('id', 'N/A')[:8]} S:{score:.2f}"
+            cls = polygon_data.get('class') or polygon_data.get('class_name') or '-'
+            pid = str(polygon_data.get('id', 'N/A'))[:8]
+            label = f"C:{cls} S:{score:.2f} ID:{pid}"
 
-            cv2.putText(overlay, label, (centroid_x, centroid_y),
-                       cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thickness)
-            cv2.putText(overlay, label, (centroid_x, centroid_y),
+            # Offset label away from polygon centroid
+            base_off = max(10, int(20 * font_scale))
+            dx = base_off + int((i % 3) * 5 * font_scale)
+            dy = base_off + int((i % 5) * 3 * font_scale)
+            lx = min(max(0, cx + dx), W - 1)
+            ly = min(max(0, cy - dy), H - 1)
+
+            # Draw text with simple outline for contrast
+            cv2.putText(overlay, label, (lx, ly),
+                       cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thickness+1)
+            cv2.putText(overlay, label, (lx, ly),
                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness-1))
 
     return overlay
@@ -550,12 +561,14 @@ def draw_keypoint_overlay(image: np.ndarray, keypoints_A: List[Tuple[float, floa
     return overlay
 
 
-def apply_line_filter(image: np.ndarray) -> np.ndarray:
+def apply_line_filter(image: np.ndarray, wavelength: float = 8, sigma: float = 2) -> np.ndarray:
     """
     Apply line-enhancing filter to emphasize crack edges.
 
     Args:
         image: Input grayscale image
+        wavelength: Gabor wavelength in pixels (4=fine, 8=medium, 16=coarse)
+        sigma: Gabor standard deviation (1.5=tight, 2=medium, 3=wide)
 
     Returns:
         Line-enhanced image
@@ -575,9 +588,9 @@ def apply_line_filter(image: np.ndarray) -> np.ndarray:
         # Convert angle to radians
         theta = np.deg2rad(angle)
 
-        # Create Gabor kernel with more conservative parameters
-        kernel = cv2.getGaborKernel((15, 15), sigma=2, theta=theta,
-                                   lambd=8, gamma=0.7, psi=0)
+        # Create Gabor kernel with configurable parameters
+        kernel = cv2.getGaborKernel((15, 15), sigma=sigma, theta=theta,
+                                   lambd=wavelength, gamma=0.7, psi=0)
 
         # Apply Gabor filter using float32 for proper processing
         filtered = cv2.filter2D(blurred, cv2.CV_32F, kernel)
@@ -600,22 +613,25 @@ def apply_line_filter(image: np.ndarray) -> np.ndarray:
     return enhanced
 
 
-def apply_blob_filter(image: np.ndarray) -> np.ndarray:
+def apply_blob_filter(image: np.ndarray, scales: list = None) -> np.ndarray:
     """
     Apply blob-enhancing filter to emphasize potholes and surface defects.
 
     Args:
         image: Input grayscale image
+        scales: List of sigma values for LoG scales ([0.5,1,2,4]=small, [1,2,4,8]=current, [2,4,8,16]=large)
 
     Returns:
         Blob-enhanced image
     """
+    if scales is None:
+        scales = [1.0, 2.0, 4.0, 8.0]
+
     # Apply Gaussian blur to reduce fine texture
     blurred = cv2.GaussianBlur(image, (5, 5), 0)
 
     # Apply Laplacian of Gaussian (LoG) for blob detection
     # Multiple scales to detect blobs of different sizes
-    scales = [1.0, 2.0, 4.0, 8.0]
     log_responses = []
 
     for sigma in scales:
@@ -630,7 +646,10 @@ def apply_blob_filter(image: np.ndarray) -> np.ndarray:
 
         # Normalize and convert back to uint8
         normalized = np.abs(laplacian)
-        normalized = (normalized / normalized.max() * 255).astype(np.uint8)
+        if normalized.max() > 0:
+            normalized = (normalized / normalized.max() * 255).astype(np.uint8)
+        else:
+            normalized = np.zeros_like(normalized, dtype=np.uint8)
         log_responses.append(normalized)
 
     # Combine all scales by taking maximum response
@@ -646,9 +665,462 @@ def apply_blob_filter(image: np.ndarray) -> np.ndarray:
     return enhanced
 
 
+def apply_sharpening_filter(image: np.ndarray, alpha: float = 0.8) -> np.ndarray:
+    """
+    Apply unsharp masking filter to enhance fine details and edges.
+
+    Args:
+        image: Input grayscale image
+        alpha: Sharpening strength (0.3=light, 0.8=medium, 1.5=strong)
+
+    Returns:
+        Sharpened image
+    """
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    # Create Gaussian blur
+    blurred = cv2.GaussianBlur(image, (5, 5), 1.0)
+
+    # Create unsharp mask: original - blurred
+    unsharp_mask = cv2.subtract(image, blurred)
+
+    # Add weighted unsharp mask back to original
+    sharpened = cv2.addWeighted(image, 1.0, unsharp_mask, alpha, 0)
+
+    return sharpened
+
+
+def apply_clahe_filter(image: np.ndarray, clip_limit: float = 3.0, tile_grid_size: tuple = (8, 8)) -> np.ndarray:
+    """
+    Apply Contrast Limited Adaptive Histogram Equalization for varying lighting conditions.
+
+    Args:
+        image: Input grayscale image
+        clip_limit: Contrast clipping threshold (2.0=conservative, 3.0=balanced, 5.0=aggressive)
+        tile_grid_size: Size of neighborhood tiles (4x4=conservative, 8x8=balanced, 16x16=aggressive)
+
+    Returns:
+        CLAHE enhanced image
+    """
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    # Create CLAHE object
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
+
+    # Apply CLAHE
+    enhanced = clahe.apply(image)
+
+    return enhanced
+
+
+def apply_blackhat_filter(image: np.ndarray, kernel_size: tuple = (5, 20)) -> np.ndarray:
+    """
+    Apply morphological black-hat transform to detect dark linear features (open cracks).
+
+    Args:
+        image: Input grayscale image
+        kernel_size: Morphological kernel size (width, height) - (3,15)=thin, (5,20)=medium, (7,25)=thick
+
+    Returns:
+        Black-hat filtered image
+    """
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    # Create elliptical structuring element oriented for linear features
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
+
+    # Apply black-hat transform (closing - original)
+    blackhat = cv2.morphologyEx(image, cv2.MORPH_BLACKHAT, kernel)
+
+    # Enhance contrast of detected features
+    enhanced = cv2.convertScaleAbs(blackhat, alpha=1.5, beta=10)
+
+    return enhanced
+
+
+def apply_frangi_filter(image: np.ndarray, sigmas: list = None, beta1: float = 0.5, beta2: float = 15) -> np.ndarray:
+    """
+    Apply Frangi vesselness filter to detect tubular/vessel-like structures (cracks).
+
+    Args:
+        image: Input grayscale image
+        sigmas: List of scales for multi-scale detection ([0.5,1,1.5]=fine, [1,2,3]=medium, [2,4,6]=coarse)
+        beta1: Sensitivity to blob-like structures (lower = more selective for tubes)
+        beta2: Sensitivity to noise (higher = less noise sensitive)
+
+    Returns:
+        Frangi filtered image
+    """
+    if sigmas is None:
+        sigmas = [1.0, 2.0, 3.0]
+
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    # Convert to float for processing
+    img_float = image.astype(np.float64)
+
+    responses = []
+
+    for sigma in sigmas:
+        # Create proper Hessian kernels (second derivatives of Gaussian)
+        kernel_size = int(6 * sigma + 1)
+        if kernel_size % 2 == 0:
+            kernel_size += 1
+
+        # Generate coordinate grids
+        x = np.arange(kernel_size) - kernel_size // 2
+        y = np.arange(kernel_size) - kernel_size // 2
+        X, Y = np.meshgrid(x, y)
+
+        # Second derivatives of 2D Gaussian
+        gauss = np.exp(-(X**2 + Y**2) / (2 * sigma**2))
+        gauss_norm = gauss / np.sum(gauss)
+
+        # Proper Hessian kernels
+        Kxx = gauss_norm * (X**2 / sigma**4 - 1 / sigma**2)
+        Kyy = gauss_norm * (Y**2 / sigma**4 - 1 / sigma**2)
+        Kxy = gauss_norm * (X * Y / sigma**4)
+
+        # Apply Hessian filters
+        Ixx = cv2.filter2D(img_float, cv2.CV_64F, Kxx)
+        Iyy = cv2.filter2D(img_float, cv2.CV_64F, Kyy)
+        Ixy = cv2.filter2D(img_float, cv2.CV_64F, Kxy)
+
+        # Vectorized eigenvalue computation
+        h, w = img_float.shape
+        vesselness = np.zeros((h, w), dtype=np.float64)
+
+        # Process in batches to avoid memory issues
+        batch_size = 1000
+        for i in range(0, h, batch_size):
+            end_i = min(i + batch_size, h)
+
+            # Get batch of Hessian matrices
+            batch_Ixx = Ixx[i:end_i, :].flatten()
+            batch_Iyy = Iyy[i:end_i, :].flatten()
+            batch_Ixy = Ixy[i:end_i, :].flatten()
+
+            # Create Hessian matrices for batch
+            n_pixels = len(batch_Ixx)
+            H_batch = np.zeros((n_pixels, 2, 2))
+            H_batch[:, 0, 0] = batch_Ixx
+            H_batch[:, 1, 1] = batch_Iyy
+            H_batch[:, 0, 1] = batch_Ixy
+            H_batch[:, 1, 0] = batch_Ixy
+
+            # Compute eigenvalues for batch
+            eigenvals = np.linalg.eigvals(H_batch)  # Shape: (n_pixels, 2)
+
+            # Sort eigenvalues by absolute value (preserve signs)
+            abs_eigenvals = np.abs(eigenvals)
+            sorted_indices = np.argsort(abs_eigenvals, axis=1)
+
+            # Get sorted eigenvalues (keeping original signs)
+            lambda1 = eigenvals[np.arange(n_pixels), sorted_indices[:, 0]]  # Smaller absolute value
+            lambda2 = eigenvals[np.arange(n_pixels), sorted_indices[:, 1]]  # Larger absolute value
+
+            # Frangi vesselness measure (vectorized)
+            # Only consider dark structures (lambda2 < 0)
+            valid_pixels = lambda2 < -1e-6
+
+            if np.any(valid_pixels):
+                l1_valid = lambda1[valid_pixels]
+                l2_valid = lambda2[valid_pixels]
+
+                # Compute Rb and S for valid pixels
+                Rb = np.abs(l1_valid / l2_valid)
+                S = np.sqrt(l1_valid**2 + l2_valid**2)
+
+                # Frangi response
+                frangi_response = np.exp(-Rb**2 / (2 * beta1**2)) * (1 - np.exp(-S**2 / (2 * beta2**2)))
+
+                # Store results
+                batch_vesselness = np.zeros(n_pixels)
+                batch_vesselness[valid_pixels] = frangi_response
+
+                # Reshape and store in output
+                vesselness[i:end_i, :] = batch_vesselness.reshape(end_i - i, w)
+
+        responses.append(vesselness)
+
+    # Take maximum response across scales
+    final_response = np.maximum.reduce(responses)
+
+    # Apply threshold to remove noise
+    threshold = 0.01 * final_response.max() if final_response.max() > 0 else 0
+    final_response[final_response < threshold] = 0
+
+    # Normalize to 0-255 range
+    if final_response.max() > 0:
+        normalized = (final_response / final_response.max() * 255).astype(np.uint8)
+    else:
+        normalized = np.zeros_like(final_response, dtype=np.uint8)
+
+    return normalized
+
+
+def apply_ridge_filter(image: np.ndarray, sigma: float = 2.0, ridge_width: int = 4) -> np.ndarray:
+    """
+    Apply ridge detection filter using second-order Gaussian derivatives.
+
+    Args:
+        image: Input grayscale image
+        sigma: Standard deviation of Gaussian (1.0=thin, 2.0=medium, 3.0=thick)
+        ridge_width: Expected ridge width in pixels (2=thin, 4=medium, 6=thick)
+
+    Returns:
+        Ridge filtered image
+    """
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    img_float = image.astype(np.float64)
+
+    # Create second derivative of Gaussian kernels
+    kernel_size = int(6 * sigma + 1)
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+
+    # Generate coordinate grids
+    x = np.arange(kernel_size) - kernel_size // 2
+    y = np.arange(kernel_size) - kernel_size // 2
+    X, Y = np.meshgrid(x, y)
+
+    # Second derivatives of 2D Gaussian (properly normalized)
+    gauss = np.exp(-(X**2 + Y**2) / (2 * sigma**2))
+    gauss_norm = gauss / np.sum(gauss)
+
+    # Hessian kernels
+    Kxx = gauss_norm * (X**2 / sigma**4 - 1 / sigma**2)
+    Kyy = gauss_norm * (Y**2 / sigma**4 - 1 / sigma**2)
+    Kxy = gauss_norm * (X * Y / sigma**4)
+
+    # Apply directional second derivatives
+    Ixx = cv2.filter2D(img_float, cv2.CV_64F, Kxx)
+    Iyy = cv2.filter2D(img_float, cv2.CV_64F, Kyy)
+    Ixy = cv2.filter2D(img_float, cv2.CV_64F, Kxy)
+
+    # Vectorized ridge detection
+    h, w = img_float.shape
+
+    # Create Hessian matrices for all pixels at once
+    H = np.zeros((h, w, 2, 2))
+    H[:, :, 0, 0] = Ixx
+    H[:, :, 1, 1] = Iyy
+    H[:, :, 0, 1] = Ixy
+    H[:, :, 1, 0] = Ixy
+
+    # Reshape for batch eigenvalue computation
+    H_batch = H.reshape(-1, 2, 2)
+    eigenvals = np.linalg.eigvals(H_batch)
+
+    # Sort eigenvalues (λ1 ≤ λ2)
+    eigenvals_sorted = np.sort(eigenvals, axis=1)
+    lambda1 = eigenvals_sorted[:, 0]  # Smaller eigenvalue
+    lambda2 = eigenvals_sorted[:, 1]  # Larger eigenvalue
+
+    # Ridge detection: strong negative second derivative perpendicular to ridge
+    # Ridge condition: λ1 << 0 and |λ1| >> |λ2|
+    ridge_strength = np.zeros_like(lambda1)
+
+    # Conditions for ridge detection
+    negative_curvature = lambda1 < -0.001  # Strong negative curvature
+    ridge_like = np.abs(lambda1) > 2 * np.abs(lambda2)  # λ1 dominates λ2
+
+    valid_ridges = negative_curvature & ridge_like
+    ridge_strength[valid_ridges] = np.abs(lambda1[valid_ridges])
+
+    # Reshape back to image dimensions
+    ridge_response = ridge_strength.reshape(h, w)
+
+    # Apply non-maximum suppression along ridge direction
+    # Get the principal eigenvector (direction perpendicular to ridge)
+    eigenvecs = np.linalg.eigh(H_batch)[1]
+    ridge_direction = eigenvecs[:, :, 0].reshape(h, w, 2)  # Eigenvector for λ1
+
+    # Simple ridge strengthening based on local maxima
+    ridge_enhanced = ridge_response.copy()
+
+    # Apply threshold to remove weak responses
+    threshold = 0.1 * ridge_response.max() if ridge_response.max() > 0 else 0
+    ridge_enhanced[ridge_enhanced < threshold] = 0
+
+    # Normalize to 0-255 range
+    if ridge_enhanced.max() > 0:
+        normalized = (ridge_enhanced / ridge_enhanced.max() * 255).astype(np.uint8)
+    else:
+        normalized = np.zeros_like(ridge_enhanced, dtype=np.uint8)
+
+    return normalized
+
+
+def apply_coherence_filter(image: np.ndarray, sigma: float = 1.0, rho: float = 2.0) -> np.ndarray:
+    """
+    Apply coherence enhancement filter to improve linear structure continuity.
+
+    Args:
+        image: Input grayscale image
+        sigma: Enhancement strength parameter (1.0=conservative, 2.0=aggressive)
+        rho: Integration scale parameter (2.0=conservative, 4.0=aggressive)
+
+    Returns:
+        Coherence enhanced image
+    """
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    img_float = image.astype(np.float64)
+
+    # Compute gradients using Gaussian derivatives for better accuracy
+    kernel_size = 5
+    Ix = cv2.Sobel(img_float, cv2.CV_64F, 1, 0, ksize=kernel_size)
+    Iy = cv2.Sobel(img_float, cv2.CV_64F, 0, 1, ksize=kernel_size)
+
+    # Structure tensor elements
+    Ixx = Ix * Ix
+    Iyy = Iy * Iy
+    Ixy = Ix * Iy
+
+    # Gaussian smoothing of structure tensor with integration scale
+    blur_kernel_size = int(6 * rho + 1)
+    if blur_kernel_size % 2 == 0:
+        blur_kernel_size += 1
+
+    Sxx = cv2.GaussianBlur(Ixx, (blur_kernel_size, blur_kernel_size), rho)
+    Syy = cv2.GaussianBlur(Iyy, (blur_kernel_size, blur_kernel_size), rho)
+    Sxy = cv2.GaussianBlur(Ixy, (blur_kernel_size, blur_kernel_size), rho)
+
+    # Vectorized coherence computation
+    h, w = img_float.shape
+
+    # Create structure tensor matrices for all pixels
+    S = np.zeros((h, w, 2, 2))
+    S[:, :, 0, 0] = Sxx
+    S[:, :, 1, 1] = Syy
+    S[:, :, 0, 1] = Sxy
+    S[:, :, 1, 0] = Sxy
+
+    # Reshape for batch eigenvalue computation
+    S_batch = S.reshape(-1, 2, 2)
+    eigenvals = np.linalg.eigvals(S_batch)
+
+    # Sort eigenvalues in descending order
+    eigenvals_sorted = -np.sort(-eigenvals, axis=1)  # Sort descending
+    lambda1 = eigenvals_sorted[:, 0]  # Larger eigenvalue
+    lambda2 = eigenvals_sorted[:, 1]  # Smaller eigenvalue
+
+    # Compute coherence measure: (λ1 - λ2) / (λ1 + λ2)
+    lambda_sum = lambda1 + lambda2
+    coherence_flat = np.zeros_like(lambda1)
+
+    # Avoid division by zero
+    valid_pixels = lambda_sum > 1e-10
+    coherence_flat[valid_pixels] = (lambda1[valid_pixels] - lambda2[valid_pixels]) / lambda_sum[valid_pixels]
+
+    # Reshape back to image dimensions
+    coherence = coherence_flat.reshape(h, w)
+
+    # Compute structure orientation for directional enhancement
+    # Principal eigenvector direction (dominant gradient direction)
+    eigenvecs = np.linalg.eigh(S_batch)[1]
+    principal_direction = eigenvecs[:, :, 1].reshape(h, w, 2)  # Eigenvector for λ1
+
+    # Apply coherence-weighted enhancement
+    # Enhance along the principal direction (linear structures)
+    enhancement_factor = sigma * coherence
+
+    # Apply directional enhancement
+    enhanced = img_float.copy()
+
+    # Simple coherence-based enhancement
+    high_coherence = coherence > 0.3  # Threshold for linear structures
+    enhanced[high_coherence] = img_float[high_coherence] + \
+                               enhancement_factor[high_coherence] * img_float[high_coherence]
+
+    # Apply additional edge enhancement for high coherence regions
+    # Compute gradient magnitude
+    grad_mag = np.sqrt(Ix**2 + Iy**2)
+    grad_enhanced = grad_mag * coherence
+
+    # Combine original image with gradient enhancement
+    final_enhanced = enhanced + 0.3 * grad_enhanced
+
+    # Normalize to 0-255 range
+    final_enhanced = np.clip(final_enhanced, 0, 255)
+    return final_enhanced.astype(np.uint8)
+
+
+def apply_tophat_filter(image: np.ndarray, kernel_size: tuple = (7, 21)) -> np.ndarray:
+    """
+    Apply white top-hat morphological transform to detect bright linear features.
+
+    Args:
+        image: Input grayscale image
+        kernel_size: Morphological kernel size (width, height) - (3,9)=small, (7,21)=large
+
+    Returns:
+        White top-hat filtered image
+    """
+    if len(image.shape) == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    # Create elliptical structuring element
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
+
+    # Apply white top-hat transform (original - opening)
+    opening = cv2.morphologyEx(image, cv2.MORPH_OPEN, kernel)
+    tophat = cv2.subtract(image, opening)
+
+    # Enhance contrast of detected features
+    enhanced = cv2.convertScaleAbs(tophat, alpha=2.0, beta=10)
+
+    return enhanced
+
+
+def apply_image_filter_variant(image: np.ndarray, base_filter: str, variant: str, params: dict) -> np.ndarray:
+    """
+    Apply specified filter variant to image with parameters.
+
+    Args:
+        image: Input grayscale image
+        base_filter: Base filter type ("original", "lines", "blobs", "sharpening", "clahe", "blackhat")
+        variant: Variant name ("current", "tight", "wide", etc.)
+        params: Dictionary of filter parameters
+
+    Returns:
+        Filtered image
+    """
+    if base_filter == "original":
+        return image
+    elif base_filter == "lines":
+        return apply_line_filter(image, **params)
+    elif base_filter == "blobs":
+        return apply_blob_filter(image, **params)
+    elif base_filter == "sharpening":
+        return apply_sharpening_filter(image, **params)
+    elif base_filter == "clahe":
+        return apply_clahe_filter(image, **params)
+    elif base_filter == "blackhat":
+        return apply_blackhat_filter(image, **params)
+    elif base_filter == "frangi":
+        return apply_frangi_filter(image, **params)
+    elif base_filter == "ridge":
+        return apply_ridge_filter(image, **params)
+    elif base_filter == "coherence":
+        return apply_coherence_filter(image, **params)
+    elif base_filter == "tophat":
+        return apply_tophat_filter(image, **params)
+    else:
+        raise ValueError(f"Unknown filter type: {base_filter}")
+
+
 def apply_image_filter(image: np.ndarray, filter_type: str) -> np.ndarray:
     """
-    Apply specified filter to image.
+    Apply specified filter to image (backward compatibility function).
 
     Args:
         image: Input grayscale image
@@ -667,9 +1139,26 @@ def apply_image_filter(image: np.ndarray, filter_type: str) -> np.ndarray:
         raise ValueError(f"Unknown filter type: {filter_type}")
 
 
+def get_filter_variant_suffix(base_filter: str, variant: str) -> str:
+    """
+    Get filename suffix for filter variant.
+
+    Args:
+        base_filter: Base filter type
+        variant: Variant name
+
+    Returns:
+        Suffix string for filenames
+    """
+    if base_filter == "original":
+        return ""
+    else:
+        return f"_{base_filter}_{variant}"
+
+
 def get_filter_suffix(filter_type: str) -> str:
     """
-    Get filename suffix for filter type.
+    Get filename suffix for filter type (backward compatibility).
 
     Args:
         filter_type: Type of filter

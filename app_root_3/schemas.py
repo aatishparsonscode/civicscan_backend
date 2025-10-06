@@ -199,15 +199,19 @@ class TrackFrame:
     bbox: List[float]
     score: float
     area: float
+    polygon_classes: Optional[List[str]] = None
 
     def to_dict(self):
-        return {
+        data = {
             "frame_id": self.frame_id,
             "polygons": self.polygons,
             "bbox": self.bbox,
             "score": self.score,
             "area": self.area
         }
+        if self.polygon_classes is not None:
+            data["polygon_classes"] = self.polygon_classes
+        return data
 
 
 @dataclass
@@ -227,13 +231,17 @@ class CrackTrack:
     crack_id: int
     frames: List[TrackFrame]
     provenance: TrackProvenance
+    class_label: Optional[str] = None
 
     def to_dict(self):
-        return {
+        data = {
             "crack_id": self.crack_id,
             "frames": [f.to_dict() for f in self.frames],
             "provenance": self.provenance.to_dict()
         }
+        if self.class_label is not None:
+            data["class_label"] = self.class_label
+        return data
 
 
 def save_json(data: Any, filepath: str):

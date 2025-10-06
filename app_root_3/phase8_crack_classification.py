@@ -16,9 +16,14 @@ Outputs (per track):
 from typing import Dict, Any, List, Tuple
 import os
 import math
+import random
 
 import cv2
 import numpy as np
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 from config import (
     CRACK_CLS_EIGEN_RATIO_THRESH,
@@ -54,6 +59,37 @@ from config import (
     CRACK_CLS_OVERLAY_ALPHA,
     CRACK_CLS_AXIS_COLOR,
     CRACK_CLS_RIBBON_COLOR,
+    CRACK_STRIP_COUNT,
+    CRACK_STRIP_THICKNESS_PX,
+    CRACK_STRIP_MAX_LENGTH_PX,
+    CRACK_STRIP_HIST_BINS,
+    CRACK_STRIP_USE_CLAHE,
+    CRACK_STRIP_DEBUG_COLOR,
+    CRACK_STRIP_WIDTH_COLOR,
+    CRACK_STRIP_OVERLAY_ALPHA,
+    CRACK_STRIP_MODE,
+    CRACK_STRIP_STEP_PX,
+    CRACK_STRIP_MAX_STRIPS,
+    CRACK_STRIP_FILTER_BY_CENTER,
+    CRACK_STRIP_REQUIRE_CENTER_CROSS,
+    CRACK_STRIP_CENTER_TOL_PX,
+    CRACK_STRIP_CENTER_TOL_FRAC,
+    CRACK_STRIP_DRAW_REJECTED,
+    CRACK_STRIP_REJECTED_COLOR,
+    CRACK_STRIP_MIN_CROSS_FRAC,
+    CRACK_STRIP_REQUIRE_INSIDE,
+    CRACK_STRIP_INSIDE_STEP_PX,
+    CRACK_STRIP_KEEP_SINGLE,
+    CRACK_STRIP_BOUNDARY_MARGIN_PX,
+    CRACK_STRIP_BOUNDARY_MARGIN_FRAC,
+    CRACK_STRIP_MIN_AXIS_DIFF_DEG,
+    CRACK_STRIP_MIN_AXIS_DIFF_DEG,
+    ALLIGATOR_STRIP_ENABLE,
+    ALLIGATOR_DT_THRESH_FRAC,
+    ALLIGATOR_NMS_KERNEL,
+    ALLIGATOR_MAX_STRIPS,
+    ALLIGATOR_MIN_SPACING_PX,
+    ALLIGATOR_MIN_GRAD,
     POLYGON_THICKNESS_FRAC,
     FONT_SCALE_BASE,
 )
@@ -141,6 +177,815 @@ def _build_poly_mask(pts: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
     cnt = pts.reshape((-1, 1, 2)).astype(np.int32)
     cv2.fillPoly(M, [cnt], 255)
     return M
+
+
+def _grayscale(img: np.ndarray) -> np.ndarray:
+    if img is None:
+        return None
+    if img.ndim == 2:
+        gray = img
+    else:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if CRACK_STRIP_USE_CLAHE:
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        gray = clahe.apply(gray)
+    return gray
+
+
+def _bilinear_sample(gray: np.ndarray, x: float, y: float) -> float:
+    H, W = gray.shape[:2]
+    if x < 0 or y < 0 or x >= W - 1 or y >= H - 1:
+        xi = int(min(max(round(x), 0), W - 1))
+        yi = int(min(max(round(y), 0), H - 1))
+        return float(gray[yi, xi])
+    x0 = int(math.floor(x))
+    y0 = int(math.floor(y))
+    x1 = x0 + 1
+    y1 = y0 + 1
+    dx = x - x0
+    dy = y - y0
+    I00 = float(gray[y0, x0])
+    I10 = float(gray[y0, x1])
+    I01 = float(gray[y1, x0])
+    I11 = float(gray[y1, x1])
+    I0 = I00 * (1 - dx) + I10 * dx
+    I1 = I01 * (1 - dx) + I11 * dx
+    return I0 * (1 - dy) + I1 * dy
+
+
+def _strip_profile(gray: np.ndarray, center: Tuple[float, float], v: np.ndarray, n: np.ndarray,
+                   length_px: int, thickness_px: int) -> Tuple[np.ndarray, np.ndarray, Tuple[Tuple[float, float], Tuple[float, float]]]:
+    # s along perpendicular n, t along axis v
+    L = int(max(2, length_px))
+    T = int(max(1, thickness_px))
+    # Use odd number of samples for symmetry
+    S = L if L % 2 == 1 else L + 1
+    half = (S - 1) // 2
+    s_vals = np.arange(-half, half + 1, dtype=np.float64)
+    t_half = (T - 1) / 2.0
+    # Average across thickness
+    prof = np.zeros_like(s_vals, dtype=np.float64)
+    for i, s in enumerate(s_vals):
+        acc = 0.0
+        cnt = 0
+        for tt in np.linspace(-t_half, t_half, num=T):
+            x = center[0] + s * n[0] + tt * v[0]
+            y = center[1] + s * n[1] + tt * v[1]
+            acc += _bilinear_sample(gray, x, y)
+            cnt += 1
+        prof[i] = acc / max(1, cnt)
+    # Endpoints of the full strip in image coords
+    p1 = (center[0] - half * n[0], center[1] - half * n[1])
+    p2 = (center[0] + half * n[0], center[1] + half * n[1])
+    return prof, s_vals, (p1, p2)
+
+
+def _otsu_threshold_1d(values: np.ndarray) -> float:
+    vals = np.clip(values.astype(np.float32), 0, 255).astype(np.uint8)
+    thresh, _ = cv2.threshold(vals, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return float(thresh)
+
+
+def _width_from_profile(values: np.ndarray, s_vals: np.ndarray, thr: float) -> Tuple[float, float, float]:
+    # Use band around the darkest point
+    if values.size == 0:
+        return 0.0, 0.0, 0.0
+    idx_min = int(np.argmin(values))
+    left = idx_min
+    right = idx_min
+    while left - 1 >= 0 and values[left - 1] <= thr:
+        left -= 1
+    while right + 1 < values.size and values[right + 1] <= thr:
+        right += 1
+    width_px = float(abs(s_vals[right] - s_vals[left]))
+    return width_px, float(s_vals[left]), float(s_vals[right])
+
+
+def _dt_skeleton_points(M: np.ndarray,
+                        dt_thresh_frac: float,
+                        nms_kernel: int,
+                        max_points: int,
+                        min_spacing_px: int) -> List[Tuple[float, float]]:
+    # Distance transform
+    dt = cv2.distanceTransform((M > 0).astype(np.uint8), cv2.DIST_L2, 3).astype(np.float32)
+    dt_max = float(dt.max()) if dt.size else 0.0
+    if dt_max <= 0:
+        return []
+    # Non-maximum suppression via dilation
+    k = int(max(3, nms_kernel | 1))  # ensure odd
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    dil = cv2.dilate(dt, kernel)
+    mask_local_max = (dt == dil)
+    mask_thresh = (dt >= (float(dt_thresh_frac) * dt_max))
+    peaks = np.where(mask_local_max & mask_thresh)
+    pts = list(zip(peaks[1].tolist(), peaks[0].tolist()))  # (x,y)
+    # Sort by DT descending
+    pts.sort(key=lambda p: dt[p[1], p[0]], reverse=True)
+    selected: List[Tuple[float, float]] = []
+    min_d2 = float(min_spacing_px) ** 2
+    for (x, y) in pts:
+        ok = True
+        for (sx, sy) in selected:
+            dx = sx - x
+            dy = sy - y
+            if (dx * dx + dy * dy) < min_d2:
+                ok = False
+                break
+        if ok:
+            selected.append((float(x), float(y)))
+        if len(selected) >= int(max_points):
+            break
+    return selected
+
+
+def _measure_alligator_strips_and_draw(
+    img: np.ndarray,
+    pts: np.ndarray,
+    overlay_debug: np.ndarray,
+    color_width: Tuple[int, int, int],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    H, W = img.shape[:2]
+    M = _build_poly_mask(pts, (H, W))
+    gray = _grayscale(img)
+    if gray is None:
+        return {}, []
+    # Global PCA axis for comparison
+    ev_g, evecs_g, _ = _pca_direction(pts)
+    axis_dir = evecs_g[:, 0]
+    axis_dir = axis_dir / (np.linalg.norm(axis_dir) + 1e-9)
+
+    centers = _dt_skeleton_points(
+        M,
+        dt_thresh_frac=float(ALLIGATOR_DT_THRESH_FRAC),
+        nms_kernel=int(ALLIGATOR_NMS_KERNEL),
+        max_points=int(ALLIGATOR_MAX_STRIPS),
+        min_spacing_px=int(ALLIGATOR_MIN_SPACING_PX),
+    )
+    if not centers:
+        return {}, []
+
+    # Precompute DT gradient to get normals
+    dt = cv2.distanceTransform((M > 0).astype(np.uint8), cv2.DIST_L2, 3).astype(np.float32)
+    gx = cv2.Sobel(dt, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(dt, cv2.CV_32F, 0, 1, ksize=3)
+
+    strips: List[Dict[str, Any]] = []
+    for (cx, cy) in centers:
+        ix = int(np.clip(round(cx), 0, W - 1))
+        iy = int(np.clip(round(cy), 0, H - 1))
+        nx = float(gx[iy, ix])
+        ny = float(gy[iy, ix])
+        n_norm = math.hypot(nx, ny)
+        if not np.isfinite(n_norm) or n_norm < float(ALLIGATOR_MIN_GRAD):
+            continue
+        n = np.array([nx, ny], dtype=np.float64) / n_norm
+        v = np.array([-n[1], n[0]], dtype=np.float64)
+
+        # March along +/- n to boundary to determine inside half-length
+        def march(dir_vec: np.ndarray) -> int:
+            s = 0
+            while True:
+                x = cx + (s + 1) * dir_vec[0]
+                y = cy + (s + 1) * dir_vec[1]
+                xi = int(np.clip(round(x), 0, W - 1))
+                yi = int(np.clip(round(y), 0, H - 1))
+                if M[yi, xi] == 0:
+                    break
+                s += 1
+                if s > max(H, W):
+                    break
+            return s
+
+        sL = march(-n)
+        sR = march(+n)
+        half = int(max(1, min(sL, sR)))
+        if half < 1:
+            continue
+
+        # Build symmetric strip length and run profile sampling
+        length_px = int(2 * half)
+        prof, s_vals, (p1, p2) = _strip_profile(gray, (cx, cy), v, n, length_px, CRACK_STRIP_THICKNESS_PX)
+
+        # Restrict to inside polygon samples
+        xs_all = cx + s_vals * n[0]
+        ys_all = cy + s_vals * n[1]
+        xi_all = np.clip(np.round(xs_all).astype(np.int64), 0, W - 1)
+        yi_all = np.clip(np.round(ys_all).astype(np.int64), 0, H - 1)
+        inside_mask = (M[yi_all, xi_all] > 0)
+        s_in = s_vals[inside_mask]
+        prof_in = prof[inside_mask]
+        if s_in.size == 0:
+            continue
+
+        # Otsu on inside samples; keep darkest contiguous segments
+        hist_counts, bin_edges = np.histogram(prof_in, bins=int(CRACK_STRIP_HIST_BINS), range=(0, 255))
+        thr = _otsu_threshold_1d(prof_in)
+        dark_mask = (prof_in <= thr)
+        segments: List[Tuple[float, float]] = []
+        if np.any(dark_mask):
+            idx = np.where(dark_mask)[0]
+            start = idx[0]
+            prev = idx[0]
+            for k in idx[1:]:
+                if k == prev + 1:
+                    prev = k
+                else:
+                    segments.append((s_in[start], s_in[prev]))
+                    start = k
+                    prev = k
+            segments.append((s_in[start], s_in[prev]))
+
+        if not segments:
+            continue
+
+        # Apply same keeper rules: prefer s=0 crossing; discard near-boundary segments; choose single segment
+        keepers = segments
+        if any((min(a, b) <= 0.0 <= max(a, b)) for (a, b) in segments):
+            keepers = [(a, b) for (a, b) in segments if (min(a, b) <= 0.0 <= max(a, b))]
+
+        s_min = float(np.min(s_in))
+        s_max = float(np.max(s_in))
+        span = max(1e-6, s_max - s_min)
+        margin = max(float(CRACK_STRIP_BOUNDARY_MARGIN_PX), float(CRACK_STRIP_BOUNDARY_MARGIN_FRAC) * span)
+        interior = []
+        for (a, b) in keepers:
+            lo = min(a, b)
+            hi = max(a, b)
+            if (lo <= s_min + margin) or (hi >= s_max - margin):
+                continue
+            interior.append((a, b))
+        if interior:
+            keepers = interior
+        if not keepers:
+            continue
+        chosen = max(keepers, key=lambda seg: abs(seg[1] - seg[0]))
+
+        # Draw chosen segment (filter out near-parallel to global PCA axis or its horizontal reflection)
+        sA, sB = chosen
+        qA = (cx + sA * n[0], cy + sA * n[1])
+        qB = (cx + sB * n[0], cy + sB * n[1])
+        strip_dir = n / (np.linalg.norm(n) + 1e-9)
+        # Compare against axis and its reflection across the horizontal axis
+        axis_reflect = np.array([axis_dir[0], -axis_dir[1]], dtype=np.float64)
+        axis_reflect = axis_reflect / (np.linalg.norm(axis_reflect) + 1e-9)
+        cos1 = float(abs(strip_dir[0] * axis_dir[0] + strip_dir[1] * axis_dir[1]))
+        cos2 = float(abs(strip_dir[0] * axis_reflect[0] + strip_dir[1] * axis_reflect[1]))
+        ang1 = float(np.degrees(np.arccos(np.clip(cos1, -1.0, 1.0))))
+        ang2 = float(np.degrees(np.arccos(np.clip(cos2, -1.0, 1.0))))
+        if (ang1 < float(CRACK_STRIP_MIN_AXIS_DIFF_DEG)) or (ang2 < float(CRACK_STRIP_MIN_AXIS_DIFF_DEG)):
+            continue
+        qA_i = (int(round(qA[0])), int(round(qA[1])))
+        qB_i = (int(round(qB[0])), int(round(qB[1])))
+        layer = overlay_debug.copy()
+        cv2.line(layer, qA_i, qB_i, color_width, 2, cv2.LINE_AA)
+        overlay_debug[:] = cv2.addWeighted(layer, float(CRACK_STRIP_OVERLAY_ALPHA), overlay_debug, 1.0 - float(CRACK_STRIP_OVERLAY_ALPHA), 0)
+
+        strips.append({
+            'center_xy': [round(cx, 2), round(cy, 2)],
+            'angle_deg': None,  # local normal, not a fixed angle
+            'hist_bins': bin_edges.astype(float).round(2).tolist(),
+            'hist_counts': [int(x) for x in hist_counts.tolist()],
+            'threshold': round(thr, 2),
+            'width_px': round(float(abs(sB - sA)), 2),
+            'segment_xy': [[round(float(qA[0]), 2), round(float(qA[1]), 2)],
+                           [round(float(qB[0]), 2), round(float(qB[1]), 2)]],
+            'segments_xy': [
+                [[round(float(cx + a * n[0]), 2), round(float(cy + a * n[1]), 2)],
+                 [round(float(cx + b * n[0]), 2), round(float(cy + b * n[1]), 2)]]
+            ],
+        })
+
+    if not strips:
+        return {}, []
+
+    widths = np.array([s['width_px'] for s in strips], dtype=np.float64)
+    summary = {
+        'median_px': round(float(np.median(widths)), 2),
+        'p10_px': round(float(np.percentile(widths, 10)), 2),
+        'p90_px': round(float(np.percentile(widths, 90)), 2),
+        'count': int(widths.size),
+    }
+    return summary, strips
+
+
+def _measure_alligator_outline_strips_and_draw(
+    img: np.ndarray,
+    pts: np.ndarray,
+    overlay_debug: np.ndarray,
+    color_width: Tuple[int, int, int],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Measure widths for alligator cracks by casting strips perpendicular to the polygon outline.
+
+    For a subset of boundary points, compute local tangent from +/- ~5 px along the contour,
+    take the inward normal, and build a symmetric strip whose endpoints reach the opposite
+    side of the polygon. Sample intensity across the strip, Otsu-threshold the interior
+    to find the darkest contiguous run, and draw the resulting red width segment.
+    Strips too parallel to either PCA axis (PC1 or PC2) or their horizontal reflections
+    are rejected.
+    """
+    H, W = img.shape[:2]
+    M = _build_poly_mask(pts, (H, W))
+    gray = _grayscale(img)
+    if gray is None or np.count_nonzero(M) <= 0:
+        return {}, []
+
+    # PCA axes for orientation filtering
+    ev_g, evecs_g, _ = _pca_direction(pts)
+    axis1 = evecs_g[:, 0]
+    axis1 = axis1 / (np.linalg.norm(axis1) + 1e-9)
+    axis2 = evecs_g[:, 1]
+    axis2 = axis2 / (np.linalg.norm(axis2) + 1e-9)
+
+    # Extract dense boundary contour
+    contours, _ = cv2.findContours(M, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return {}, []
+    # pick the largest by arc length
+    best_cnt = max(contours, key=lambda c: float(cv2.arcLength(c, True)))
+    C = best_cnt.reshape(-1, 2).astype(np.float64)
+    N = int(C.shape[0])
+    if N < 5:
+        return {}, []
+
+    # Sampling params
+    step = int(max(1, ALLIGATOR_MIN_SPACING_PX))
+    k_tangent = 5  # ~5 px along contour for local tangent
+    indices = list(range(0, N, step))
+    # Limit number of strips
+    if len(indices) > int(ALLIGATOR_MAX_STRIPS):
+        stride = max(1, len(indices) // int(ALLIGATOR_MAX_STRIPS))
+        indices = indices[::stride]
+
+    strips: List[Dict[str, Any]] = []
+    for i in indices:
+        p = C[i]
+        p_prev = C[(i - k_tangent) % N]
+        p_next = C[(i + k_tangent) % N]
+        t = p_next - p_prev
+        tn = float(np.linalg.norm(t))
+        if not np.isfinite(tn) or tn < 1e-6:
+            continue
+        t = t / tn
+        n = np.array([-t[1], t[0]], dtype=np.float64)
+
+        # Pick inward normal direction
+        test = p + n  # 1 px step
+        xi = int(np.clip(round(test[0]), 0, W - 1))
+        yi = int(np.clip(round(test[1]), 0, H - 1))
+        if M[yi, xi] <= 0:
+            n = -n
+
+        # March from boundary point p along +n to far boundary
+        def march_to_boundary(start: np.ndarray, dir_vec: np.ndarray) -> Tuple[np.ndarray, int]:
+            s = 0
+            last_inside = start.copy()
+            while True:
+                s += 1
+                x = start[0] + s * dir_vec[0]
+                y = start[1] + s * dir_vec[1]
+                xi = int(np.clip(round(x), 0, W - 1))
+                yi = int(np.clip(round(y), 0, H - 1))
+                if M[yi, xi] <= 0:
+                    break
+                last_inside[0] = x
+                last_inside[1] = y
+                if s > max(H, W):
+                    break
+            return last_inside, s
+
+        p_far, s_far = march_to_boundary(p, n)
+        total_len = float(np.hypot(*(p_far - p)))
+        if total_len < 3.0:  # too thin to be reliable
+            continue
+
+        # Center strip at midpoint between near and far boundary points
+        center = 0.5 * (p + p_far)
+        length_px = int(round(total_len))
+        # Sample strip: v along tangent, n across width
+        prof, s_vals, _ = _strip_profile(gray, (float(center[0]), float(center[1])), t, n, length_px, CRACK_STRIP_THICKNESS_PX)
+
+        # Restrict samples to inside polygon
+        xs_all = center[0] + s_vals * n[0]
+        ys_all = center[1] + s_vals * n[1]
+        xi_all = np.clip(np.round(xs_all).astype(np.int64), 0, W - 1)
+        yi_all = np.clip(np.round(ys_all).astype(np.int64), 0, H - 1)
+        inside_mask = (M[yi_all, xi_all] > 0)
+        s_in = s_vals[inside_mask]
+        prof_in = prof[inside_mask]
+        if s_in.size == 0:
+            continue
+
+        # Threshold darkest interior
+        hist_counts, bin_edges = np.histogram(prof_in, bins=int(CRACK_STRIP_HIST_BINS), range=(0, 255))
+        thr = _otsu_threshold_1d(prof_in)
+        dark_mask = (prof_in <= thr)
+        segments: List[Tuple[float, float]] = []
+        if np.any(dark_mask):
+            idx = np.where(dark_mask)[0]
+            start = idx[0]
+            prev = idx[0]
+            for k in idx[1:]:
+                if k == prev + 1:
+                    prev = k
+                else:
+                    segments.append((s_in[start], s_in[prev]))
+                    start = k
+                    prev = k
+            segments.append((s_in[start], s_in[prev]))
+        if not segments:
+            continue
+
+        # Prefer s=0 crossing, then interior-only segments
+        keepers = segments
+        if any((min(a, b) <= 0.0 <= max(a, b)) for (a, b) in segments):
+            keepers = [(a, b) for (a, b) in segments if (min(a, b) <= 0.0 <= max(a, b))]
+
+        s_min = float(np.min(s_in))
+        s_max = float(np.max(s_in))
+        span = max(1e-6, s_max - s_min)
+        margin = max(float(CRACK_STRIP_BOUNDARY_MARGIN_PX), float(CRACK_STRIP_BOUNDARY_MARGIN_FRAC) * span)
+        interior = []
+        for (a, b) in keepers:
+            lo = min(a, b)
+            hi = max(a, b)
+            if (lo <= s_min + margin) or (hi >= s_max - margin):
+                continue
+            interior.append((a, b))
+        if interior:
+            keepers = interior
+        if not keepers:
+            continue
+        chosen = max(keepers, key=lambda seg: abs(seg[1] - seg[0]))
+
+        # Orientation filtering vs PC1/PC2 and their horizontal reflections
+        strip_dir = n / (np.linalg.norm(n) + 1e-9)
+        axes = []
+        for a in (axis1, axis2):
+            a = a / (np.linalg.norm(a) + 1e-9)
+            axes.append(a)
+            aref = np.array([a[0], -a[1]], dtype=np.float64)
+            aref = aref / (np.linalg.norm(aref) + 1e-9)
+            axes.append(aref)
+        too_parallel = False
+        for a in axes:
+            cosv = float(abs(strip_dir[0] * a[0] + strip_dir[1] * a[1]))
+            ang = float(np.degrees(np.arccos(np.clip(cosv, -1.0, 1.0))))
+            if ang < float(CRACK_STRIP_MIN_AXIS_DIFF_DEG):
+                too_parallel = True
+                break
+        if too_parallel:
+            continue
+
+        # Save candidate width segment (we draw after post-filtering)
+        sA, sB = chosen
+        qA = (center[0] + sA * n[0], center[1] + sA * n[1])
+        qB = (center[0] + sB * n[0], center[1] + sB * n[1])
+
+        strips.append({
+            'center_xy': [round(float(center[0]), 2), round(float(center[1]), 2)],
+            'angle_deg': None,  # local normal
+            'hist_bins': bin_edges.astype(float).round(2).tolist(),
+            'hist_counts': [int(x) for x in hist_counts.tolist()],
+            'threshold': round(thr, 2),
+            'width_px': round(float(abs(sB - sA)), 2),
+            'segment_xy': [[round(float(qA[0]), 2), round(float(qA[1]), 2)],
+                           [round(float(qB[0]), 2), round(float(qB[1]), 2)]],
+            'segments_xy': [
+                [[round(float(center[0] + sA * n[0]), 2), round(float(center[1] + sA * n[1]), 2)],
+                 [round(float(center[0] + sB * n[0]), 2), round(float(center[1] + sB * n[1]), 2)]]
+            ],
+        })
+
+    if not strips:
+        return {}, []
+
+    # Post-filtering of candidates
+    # 1) Remove top 10% longest and bottom 10% shortest by measured width
+    n_total = len(strips)
+    if n_total >= 10:
+        k = int(math.floor(0.10 * n_total))
+        if k > 0:
+            order = np.argsort([s['width_px'] for s in strips]).tolist()
+            keep_mask = np.ones(n_total, dtype=bool)
+            for idx in order[:k]:
+                keep_mask[idx] = False
+            for idx in order[-k:]:
+                keep_mask[idx] = False
+            strips = [s for i, s in enumerate(strips) if keep_mask[i]]
+
+    if not strips:
+        return {}, []
+
+    # 2) Overlap suppression on remaining strips
+    # Define segment distance and overlap predicate
+    def _pt_seg_dist(px, py, ax, ay, bx, by) -> float:
+        apx = px - ax
+        apy = py - ay
+        abx = bx - ax
+        aby = by - ay
+        ab2 = abx * abx + aby * aby
+        if ab2 <= 1e-12:
+            return math.hypot(apx, apy)
+        t = (apx * abx + apy * aby) / ab2
+        t = max(0.0, min(1.0, t))
+        qx = ax + t * abx
+        qy = ay + t * aby
+        return math.hypot(px - qx, py - qy)
+
+    def _segments_intersect(ax, ay, bx, by, cx, cy, dx, dy) -> bool:
+        def orient(x1, y1, x2, y2, x3, y3):
+            return (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+        def on_seg(x1, y1, x2, y2, x3, y3):
+            return (min(x1, x2) - 1e-9 <= x3 <= max(x1, x2) + 1e-9 and
+                    min(y1, y2) - 1e-9 <= y3 <= max(y1, y2) + 1e-9)
+        o1 = orient(ax, ay, bx, by, cx, cy)
+        o2 = orient(ax, ay, bx, by, dx, dy)
+        o3 = orient(cx, cy, dx, dy, ax, ay)
+        o4 = orient(cx, cy, dx, dy, bx, by)
+        if (o1 == 0 and on_seg(ax, ay, bx, by, cx, cy)) or \
+           (o2 == 0 and on_seg(ax, ay, bx, by, dx, dy)) or \
+           (o3 == 0 and on_seg(cx, cy, dx, dy, ax, ay)) or \
+           (o4 == 0 and on_seg(cx, cy, dx, dy, bx, by)):
+            return True
+        return (o1 > 0) != (o2 > 0) and (o3 > 0) != (o4 > 0)
+
+    def _seg_distance(a, b, c, d) -> float:
+        ax, ay = a
+        bx, by = b
+        cx, cy = c
+        dx, dy = d
+        if _segments_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+            return 0.0
+        d1 = _pt_seg_dist(ax, ay, cx, cy, dx, dy)
+        d2 = _pt_seg_dist(bx, by, cx, cy, dx, dy)
+        d3 = _pt_seg_dist(cx, cy, ax, ay, bx, by)
+        d4 = _pt_seg_dist(dx, dy, ax, ay, bx, by)
+        return min(d1, d2, d3, d4)
+
+    ov_thresh = float(max(2, int(ALLIGATOR_MIN_SPACING_PX)))
+    m = len(strips)
+    if m >= 2:
+        # Build adjacency and degree counts
+        adj = [[False] * m for _ in range(m)]
+        deg = [0] * m
+        for i in range(m):
+            ai, bi = strips[i]['segment_xy']
+            a = (float(ai[0]), float(ai[1]))
+            b = (float(bi[0]), float(bi[1]))
+            for j in range(i + 1, m):
+                aj, bj = strips[j]['segment_xy']
+                c = (float(aj[0]), float(aj[1]))
+                d = (float(bj[0]), float(bj[1]))
+                if _seg_distance(a, b, c, d) <= ov_thresh:
+                    adj[i][j] = adj[j][i] = True
+                    deg[i] += 1
+                    deg[j] += 1
+
+        # Find connected components
+        visited = [False] * m
+        components = []
+        for i in range(m):
+            if visited[i]:
+                continue
+            stack = [i]
+            visited[i] = True
+            comp = [i]
+            while stack:
+                u = stack.pop()
+                for v in range(m):
+                    if adj[u][v] and not visited[v]:
+                        visited[v] = True
+                        stack.append(v)
+                        comp.append(v)
+            components.append(comp)
+
+        keep_idx = set(range(m))
+        for comp in components:
+            if len(comp) <= 1:
+                continue
+            dmax = max(deg[i] for i in comp)
+            if dmax > 1:
+                # Keep only those with max overlap count in this component
+                for i in comp:
+                    if deg[i] < dmax and i in keep_idx:
+                        keep_idx.remove(i)
+            else:
+                # Pair-case overlaps (deg=1 edges). For each edge, drop longer one.
+                # Build list of edges in this component
+                to_drop = set()
+                seen_pairs = set()
+                for i in comp:
+                    for j in comp:
+                        if i < j and adj[i][j] and (deg[i] == 1 and deg[j] == 1):
+                            if (i, j) in seen_pairs:
+                                continue
+                            seen_pairs.add((i, j))
+                            wi = float(strips[i]['width_px'])
+                            wj = float(strips[j]['width_px'])
+                            drop = i if wi >= wj else j
+                            to_drop.add(drop)
+                for d_idx in to_drop:
+                    if d_idx in keep_idx:
+                        keep_idx.remove(d_idx)
+
+        if keep_idx and len(keep_idx) < m:
+            strips = [s for k, s in enumerate(strips) if k in keep_idx]
+
+    if not strips:
+        return {}, []
+
+    # Draw survivors
+    for s in strips:
+        a, b = s['segment_xy']
+        qA_i = (int(round(float(a[0]))), int(round(float(a[1]))))
+        qB_i = (int(round(float(b[0]))), int(round(float(b[1]))))
+        layer = overlay_debug.copy()
+        cv2.line(layer, qA_i, qB_i, color_width, 2, cv2.LINE_AA)
+        overlay_debug[:] = cv2.addWeighted(layer, float(CRACK_STRIP_OVERLAY_ALPHA), overlay_debug, 1.0 - float(CRACK_STRIP_OVERLAY_ALPHA), 0)
+
+    widths = np.array([s['width_px'] for s in strips], dtype=np.float64)
+    summary = {
+        'median_px': round(float(np.median(widths)), 2),
+        'p10_px': round(float(np.percentile(widths, 10)), 2),
+        'p90_px': round(float(np.percentile(widths, 90)), 2),
+        'count': int(widths.size),
+    }
+    return summary, strips
+
+
+def _measure_strips_and_draw(
+    img: np.ndarray,
+    pts: np.ndarray,
+    metrics: Dict[str, Any],
+    overlay_debug: np.ndarray,
+    color_strip: Tuple[int, int, int],
+    color_width: Tuple[int, int, int],
+    count: int = CRACK_STRIP_COUNT,
+    thickness_px: int = CRACK_STRIP_THICKNESS_PX,
+    length_px: int = CRACK_STRIP_MAX_LENGTH_PX,
+    hist_bins: int = CRACK_STRIP_HIST_BINS,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    H, W = img.shape[:2]
+    gray = _grayscale(img)
+    if gray is None:
+        return {}, []
+
+    # Basis vectors
+    v = np.asarray(metrics.get('dir_v') or [1.0, 0.0], dtype=np.float64)
+    v = v / (np.linalg.norm(v) + 1e-9)
+    n = np.array([-v[1], v[0]], dtype=np.float64)
+
+    cx, cy = _centroid(pts)
+    M = _build_poly_mask(pts, (H, W))
+    ys, xs = np.nonzero(M)
+    if xs.size == 0:
+        return {}, []
+    P = np.stack([xs.astype(np.float64) - cx, ys.astype(np.float64) - cy], axis=1)
+    proj = np.dot(P, v)
+    t_min = float(np.min(proj))
+    t_max = float(np.max(proj))
+    if not np.isfinite(t_min) or not np.isfinite(t_max) or t_max <= t_min:
+        return {}, []
+
+    # Build t positions
+    t_positions: List[float] = []
+    if CRACK_STRIP_MODE == "dense":
+        step = max(1, int(CRACK_STRIP_STEP_PX))
+        # create int steps in axis pixels
+        start = int(math.ceil(t_min))
+        end = int(math.floor(t_max))
+        for t in range(start, end + 1, step):
+            cx_t = cx + t * v[0]
+            cy_t = cy + t * v[1]
+            xi = int(round(cx_t))
+            yi = int(round(cy_t))
+            if 0 <= xi < W and 0 <= yi < H and M[yi, xi] > 0:
+                t_positions.append(float(t))
+        if len(t_positions) > CRACK_STRIP_MAX_STRIPS:
+            # downsample uniformly
+            stride = max(1, len(t_positions) // CRACK_STRIP_MAX_STRIPS)
+            t_positions = t_positions[::stride]
+    else:
+        rng = random.Random(int(cx * 73856093) ^ int(cy * 19349663))  # deterministic per polygon
+        for _ in range(int(count)):
+            t_positions.append(rng.uniform(t_min, t_max))
+
+    strips: List[Dict[str, Any]] = []
+    half_strip = (int(max(2, length_px)) - 1) / 2.0
+    for t in t_positions:
+        center = (cx + t * v[0], cy + t * v[1])
+        prof, s_vals, (p1, p2) = _strip_profile(gray, center, v, n, length_px, thickness_px)
+        # Compute inside mask along strip
+        xs_all = center[0] + s_vals * n[0]
+        ys_all = center[1] + s_vals * n[1]
+        xi_all = np.clip(np.round(xs_all).astype(np.int64), 0, W - 1)
+        yi_all = np.clip(np.round(ys_all).astype(np.int64), 0, H - 1)
+        inside_mask = (M[yi_all, xi_all] > 0)
+        # Restrict to inside polygon samples
+        s_in = s_vals[inside_mask]
+        prof_in = prof[inside_mask]
+        if s_in.size == 0:
+            continue
+        # Threshold darkest parts
+        hist_counts, bin_edges = np.histogram(prof_in, bins=int(hist_bins), range=(0, 255))
+        thr = _otsu_threshold_1d(prof_in)
+        dark_mask = (prof_in <= thr)
+        # Find contiguous dark segments
+        segments = []
+        if np.any(dark_mask):
+            idx = np.where(dark_mask)[0]
+            # split idx into runs
+            start = idx[0]
+            prev = idx[0]
+            for k in idx[1:]:
+                if k == prev + 1:
+                    prev = k
+                else:
+                    segments.append((s_in[start], s_in[prev]))
+                    start = k
+                    prev = k
+            segments.append((s_in[start], s_in[prev]))
+
+        # If any dark segment touches the PCA line (s=0), prefer only those
+        keepers = segments
+        if any((min(sA, sB) <= 0.0 <= max(sA, sB)) for (sA, sB) in segments):
+            keepers = [(sA, sB) for (sA, sB) in segments if (min(sA, sB) <= 0.0 <= max(sA, sB))]
+
+        # Discard segments that touch polygon boundary along the strip (keep interior only)
+        s_min = float(np.min(s_in))
+        s_max = float(np.max(s_in))
+        span = max(1e-6, s_max - s_min)
+        margin = max(float(CRACK_STRIP_BOUNDARY_MARGIN_PX), float(CRACK_STRIP_BOUNDARY_MARGIN_FRAC) * span)
+        interior = []
+        for (sA, sB) in keepers:
+            lo = min(sA, sB)
+            hi = max(sA, sB)
+            if (lo <= s_min + margin) or (hi >= s_max - margin):
+                continue
+            interior.append((sA, sB))
+        if interior:
+            keepers = interior
+
+        # Reduce to a single segment if requested: choose one that touches s=0 if present, else longest
+        chosen = None
+        if keepers:
+            center_touch = [(sA, sB) for (sA, sB) in keepers if (min(sA, sB) <= 0.0 <= max(sA, sB))]
+            cand = center_touch if center_touch else keepers
+            # choose by max length
+            chosen = max(cand, key=lambda seg: abs(seg[1] - seg[0]))
+
+        # Draw chosen dark segment in red
+        longest_seg = None
+        if chosen is not None:
+            sA, sB = chosen
+            # Angle guardrail against near-parallel to PCA axis or its horizontal reflection
+            strip_dir = n / (np.linalg.norm(n) + 1e-9)
+            axis_dir = v / (np.linalg.norm(v) + 1e-9)
+            axis_reflect = np.array([axis_dir[0], -axis_dir[1]], dtype=np.float64)
+            axis_reflect = axis_reflect / (np.linalg.norm(axis_reflect) + 1e-9)
+            cos1 = float(abs(strip_dir[0] * axis_dir[0] + strip_dir[1] * axis_dir[1]))
+            cos2 = float(abs(strip_dir[0] * axis_reflect[0] + strip_dir[1] * axis_reflect[1]))
+            ang1 = float(np.degrees(np.arccos(np.clip(cos1, -1.0, 1.0))))
+            ang2 = float(np.degrees(np.arccos(np.clip(cos2, -1.0, 1.0))))
+            if (ang1 >= float(CRACK_STRIP_MIN_AXIS_DIFF_DEG)) and (ang2 >= float(CRACK_STRIP_MIN_AXIS_DIFF_DEG)):
+                qA = (center[0] + sA * n[0], center[1] + sA * n[1])
+                qB = (center[0] + sB * n[0], center[1] + sB * n[1])
+                qA_i = (int(round(qA[0])), int(round(qA[1])))
+                qB_i = (int(round(qB[0])), int(round(qB[1])))
+                layer = overlay_debug.copy()
+                cv2.line(layer, qA_i, qB_i, color_width, 2, cv2.LINE_AA)
+                overlay_debug[:] = cv2.addWeighted(layer, float(CRACK_STRIP_OVERLAY_ALPHA), overlay_debug, 1.0 - float(CRACK_STRIP_OVERLAY_ALPHA), 0)
+                longest_seg = (qA, qB)
+
+        # Keep strip entry if any dark segment exists
+        if longest_seg is not None:
+            # For JSON, record all segments and longest summary width
+            segments_xy = [
+                [[round(float(center[0] + chosen[0] * n[0]), 2), round(float(center[1] + chosen[0] * n[1]), 2)],
+                 [round(float(center[0] + chosen[1] * n[0]), 2), round(float(center[1] + chosen[1] * n[1]), 2)]]
+            ]
+            strips.append({
+                'center_xy': [round(center[0], 2), round(center[1], 2)],
+                'angle_deg': round(float(metrics.get('angle_deg', 0.0)) + 90.0, 2),  # perpendicular
+                'hist_bins': bin_edges.astype(float).round(2).tolist(),
+                'hist_counts': [int(x) for x in hist_counts.tolist()],
+                'threshold': round(thr, 2),
+                'width_px': round(float(abs(chosen[1] - chosen[0])), 2),
+                'segment_xy': [[round(float(longest_seg[0][0]), 2), round(float(longest_seg[0][1]), 2)],
+                               [round(float(longest_seg[1][0]), 2), round(float(longest_seg[1][1]), 2)]],
+                'segments_xy': segments_xy,
+            })
+
+    widths = np.array([s['width_px'] for s in strips], dtype=np.float64)
+    if widths.size == 0:
+        return {}, strips
+    summary = {
+        'median_px': round(float(np.median(widths)), 2),
+        'p10_px': round(float(np.percentile(widths, 10)), 2),
+        'p90_px': round(float(np.percentile(widths, 90)), 2),
+        'count': int(widths.size),
+    }
+    return summary, strips
 
 
 def _kmeans_1d(values: np.ndarray, max_iter: int = 20) -> Tuple[float, float, float]:
@@ -387,6 +1232,57 @@ def _classify_polygon(
         ctype = "transverse"
     else:
         ctype = "longitudinal"
+
+    # Compute principal-axis segment inside polygon for length estimates
+    axis_seg_xy = None
+    axis_len_px = None
+    try:
+        # Use projections of polygon points to get a t-range along axis; sample integer steps
+        t_min = float(np.min(proj_along)) if proj_along.size else -0.0
+        t_max = float(np.max(proj_along)) if proj_along.size else 0.0
+        t0 = int(math.floor(t_min))
+        t1 = int(math.ceil(t_max))
+        if t1 >= t0:
+            inside_flags = []
+            ts = []
+            for t in range(t0, t1 + 1):
+                x = cx + t * v[0]
+                y = cy + t * v[1]
+                xi = int(np.clip(round(x), 0, W - 1))
+                yi = int(np.clip(round(y), 0, H - 1))
+                ts.append(t)
+                inside_flags.append(bool(poly_mask[yi, xi] > 0))
+            # Find contiguous inside run; prefer the one containing t=0 else the longest
+            best = None
+            best_len = -1
+            current_start = None
+            for i, flag in enumerate(inside_flags + [False]):  # sentinel
+                if flag and current_start is None:
+                    current_start = i
+                if (not flag or i == len(inside_flags)) and current_start is not None:
+                    start_i = current_start
+                    end_i = i - 1
+                    current_start = None
+                    seg_t0 = ts[start_i]
+                    seg_t1 = ts[end_i]
+                    length_i = abs(seg_t1 - seg_t0)
+                    # Prefer segment containing 0
+                    contains_zero = (seg_t0 <= 0 <= seg_t1) or (seg_t1 <= 0 <= seg_t0)
+                    score = (1 if contains_zero else 0, length_i)
+                    if score > (1 if (best and best[2]) else 0, best_len):
+                        best = (seg_t0, seg_t1, contains_zero)
+                        best_len = length_i
+            if best is not None:
+                seg_t0, seg_t1, _ = best
+                q0 = (cx + seg_t0 * v[0], cy + seg_t0 * v[1])
+                q1 = (cx + seg_t1 * v[0], cy + seg_t1 * v[1])
+                axis_seg_xy = [[round(float(q0[0]), 2), round(float(q0[1]), 2)],
+                               [round(float(q1[0]), 2), round(float(q1[1]), 2)]]
+                axis_len_px = float(math.hypot(q1[0] - q0[0], q1[1] - q0[1]))
+    except Exception:
+        axis_seg_xy = None
+        axis_len_px = None
+
     return ctype, {
         "angle_deg": angle_deg,
         "elongation_ratio": ratio,
@@ -396,6 +1292,8 @@ def _classify_polygon(
         "line_length_px": L,
         "dir_v": [float(v[0]), float(v[1])],
         "ribbon_box": box.tolist(),
+        "axis_segment_xy": axis_seg_xy,
+        "axis_length_px": round(axis_len_px, 2) if axis_len_px is not None else None,
     }
 
 
@@ -620,7 +1518,10 @@ def classify_cracks_phase8(
                     color = (255, 0, 255)
 
                 cnt = pts_sub.reshape((-1, 1, 2)).astype(np.int32)
+                # Draw polygon on main overlay
                 cv2.polylines(overlay, [cnt], isClosed=True, color=color, thickness=thickness)
+                # Also draw original polygon on debug overlay for context
+                cv2.polylines(overlay_debug, [cnt], isClosed=True, color=color, thickness=max(1, thickness // 2))
                 label = f"{ctype} ({metrics['angle_deg']:.0f}°)"
                 tx, ty = int(cx), int(max(0, min(H - 5, cy - 5)))
                 cv2.putText(overlay, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness // 2), cv2.LINE_AA)
@@ -637,6 +1538,33 @@ def classify_cracks_phase8(
                     )
                     cv2.imwrite(child_overlay_path, child_img)
                     all_child_overlays.append(child_overlay_path)
+
+                # Width profiling for linear cracks (strips perpendicular to axis)
+                width_summary = None
+                width_strips = None
+                if ctype in ("longitudinal", "transverse"):
+                    try:
+                        ws, slist = _measure_strips_and_draw(
+                            img, pts_sub, metrics, overlay_debug,
+                            color_strip=CRACK_STRIP_DEBUG_COLOR,
+                            color_width=CRACK_STRIP_WIDTH_COLOR,
+                        )
+                        width_summary = ws if ws else None
+                        width_strips = slist if slist else None
+                    except Exception:
+                        width_summary = None
+                        width_strips = None
+                elif ctype == "alligator" and ALLIGATOR_STRIP_ENABLE:
+                    try:
+                        # Use outline-normal bridges across the polygon
+                        ws, slist = _measure_alligator_outline_strips_and_draw(
+                            img, pts_sub, overlay_debug, CRACK_STRIP_WIDTH_COLOR
+                        )
+                        width_summary = ws if ws else None
+                        width_strips = slist if slist else None
+                    except Exception:
+                        width_summary = None
+                        width_strips = None
 
                 # Debug overlay: ribbon, axis, and metrics
                 if CRACK_CLS_VERBOSE_OVERLAY:
@@ -683,12 +1611,22 @@ def classify_cracks_phase8(
                     "source_index": src_idx,
                     "origin": child.get('role') if use_children else 'original',
                 }
+                # Include principal-axis segment for linear types (for Phase 9 length estimation)
+                if ctype in ("longitudinal", "transverse"):
+                    if metrics.get("axis_segment_xy") is not None:
+                        result_entry["axis_segment_xy"] = metrics.get("axis_segment_xy")
+                    if metrics.get("axis_length_px") is not None:
+                        result_entry["axis_length_px"] = metrics.get("axis_length_px")
                 if child.get('split_group_id') is not None:
                     result_entry["split_group_id"] = int(child.get('split_group_id'))
                 if child.get('child_index') is not None:
                     result_entry["split_child_index"] = int(child.get('child_index'))
                 if child_overlay_path is not None:
                     result_entry["overlay_path"] = child_overlay_path
+                if width_summary is not None:
+                    result_entry["width_summary"] = width_summary
+                if width_strips is not None:
+                    result_entry["strip_profiles"] = width_strips
                 results.append(result_entry)
                 totals[ctype] = totals.get(ctype, 0) + 1
 

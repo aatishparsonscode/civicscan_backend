@@ -27,7 +27,9 @@ from phase5_track_merging import merge_fragmented_tracks
 from phase6_best_frame import select_best_frames
 from phase6_5_arbitration import arbitrate_best_frames
 from phase7_best_video import make_best_frames_video
-# from phase8_crack_measurement import measure_cracks_orientation  # TODO: Implement this module
+from phase8_crack_classification import classify_cracks_phase8
+from phase9_measurement import measure_widths_phase9
+from phase10_report import generate_phase10_report
 from utils import create_output_directories
 import json
 import glob
@@ -313,11 +315,11 @@ class ProcessingStatus(BaseModel):
 class PipelineConfig(BaseModel):
     model_path: Optional[str] = DEFAULT_MODEL_PATH
     run_all_phases: bool = True
-    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8"]
+    phases_to_run: Optional[List[str]] = None  # ["phase0", "phase1", "phase2", "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8", "phase9", "phase10"]
     frame_start: Optional[int] = 1  # Frame number to start from (1-indexed)
     max_frames: Optional[int] = None  # Maximum number of frames to process
     # New: start at a specific phase and run all following phases (overrides phases_to_run)
-    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5","phase6","phase6_5","phase7","phase8"
+    start_phase: Optional[str] = None  # one of: "phase0","phase1","phase2","phase3","phase3_5","phase4","phase5","phase6","phase6_5","phase7","phase8","phase9","phase10"
 
 
 class VideoMetadata(BaseModel):
@@ -344,7 +346,9 @@ async def root():
             "Phase 6: Best Frame Selection",
             "Phase 6.5: Cross-class Arbitration (optional)",
             "Phase 7: Best-Frames Video",
-            "Phase 8: Pavement Trimming"
+            "Phase 8: Crack Type Classification",
+            "Phase 9: Width Measurement (Homography)",
+            "Phase 10: Crack Report Generation"
         ]
     }
 
@@ -731,7 +735,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
             # Build the phase execution plan
             phases_order = [
                 "phase0", "phase1", "phase2",
-                "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8"
+                "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8", "phase9", "phase10"
             ]
             if config.start_phase:
                 try:
@@ -933,16 +937,53 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 update_job_phase(job_id, "phase7", phase7_results)
                 logger.info(f"Job {job_id}: Phase 7 complete - Video at {phase7_results.get('video_path')}")
 
-            # Phase 8: Crack Measurement (orientation/type) - TODO: Implement phase8_crack_measurement module
-            # if should_run("phase8"):
-            #     logger.info(f"Job {job_id}: Starting Phase 8 - Crack Measurement")
-            #     phase8_results = measure_cracks_orientation(
-            #         phase6_5_dir="phase6_arbitrated_frames",
-            #         frames_dir="video_frames",
-            #         output_dir="phase8_crack_measurement"
-            #     )
-            #     update_job_phase(job_id, "phase8", phase8_results)
-            #     logger.info(f"Job {job_id}: Phase 8 complete - {phase8_results.get('tracks_processed', 0)} tracks processed")
+            # Phase 8: Crack Type Classification
+            if should_run("phase8"):
+                logger.info(f"Job {job_id}: Starting Phase 8 - Crack Type Classification")
+                phase8_results = classify_cracks_phase8(
+                    phase6_5_dir="phase6_arbitrated_frames",
+                    frames_dir="video_frames",
+                    output_dir="phase8_crack_classification"
+                )
+                update_job_phase(job_id, "phase8", phase8_results)
+                logger.info(
+                    "Job %s: Phase 8 complete - %d tracks processed, overlays=%d",
+                    job_id,
+                    int(phase8_results.get("tracks_processed", 0)),
+                    int(phase8_results.get("overlays_written", 0)),
+                )
+
+            # Phase 9: Width Measurement (Homography)
+            if should_run("phase9"):
+                logger.info(f"Job {job_id}: Starting Phase 9 - Width Measurement (Homography)")
+                phase9_results = measure_widths_phase9(
+                    phase8_dir="phase8_crack_classification",
+                    calib_dir="calibration",
+                    output_dir="phase9_measurements",
+                )
+                update_job_phase(job_id, "phase9", phase9_results)
+                logger.info(
+                    "Job %s: Phase 9 complete - %s (segments mapped=%s)",
+                    job_id,
+                    phase9_results.get("status"),
+                    phase9_results.get("segments_mapped"),
+                )
+
+            # Phase 10: Final Crack Report
+            if should_run("phase10"):
+                logger.info(f"Job {job_id}: Starting Phase 10 - Crack Report Generation")
+                phase10_results = generate_phase10_report(
+                    phase9_dir="phase9_measurements",
+                    frames_dir="video_frames",
+                    output_dir="phase10_report",
+                )
+                update_job_phase(job_id, "phase10", phase10_results)
+                logger.info(
+                    "Job %s: Phase 10 complete - summary at %s (records=%s)",
+                    job_id,
+                    phase10_results.get("summary_path"),
+                    phase10_results.get("total_records"),
+                )
 
             # Mark as completed
             job["status"] = "completed"
@@ -1132,7 +1173,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "app:app",
         host="0.0.0.0",
-        port=8000,
+        port=8080,
         reload=False,
         log_level="info"
     )

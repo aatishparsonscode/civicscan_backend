@@ -3,10 +3,64 @@ Phase 0: Video frame extraction.
 """
 import cv2
 import os
-from typing import Tuple, Optional
+from typing import Tuple, Optional, List
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from config import PHASE0_WRITE_BATCH_SIZE
 
 logger = logging.getLogger(__name__)
+
+
+def _write_frame_worker(args: Tuple[str, int, any]) -> bool:
+    """
+    Worker function to write a single frame to disk.
+
+    Args:
+        args: Tuple of (output_dir, frame_number, frame_data)
+
+    Returns:
+        True if write successful, False otherwise
+    """
+    output_dir, frame_number, frame = args
+    frame_filename = f"frame_{frame_number:06d}.png"
+    frame_path = os.path.join(output_dir, frame_filename)
+
+    try:
+        success = cv2.imwrite(frame_path, frame)
+        if not success:
+            logger.warning(f"Failed to write frame {frame_number}")
+            return False
+        return True
+    except Exception as e:
+        logger.error(f"Error writing frame {frame_number}: {e}")
+        return False
+
+
+def _write_frames_parallel(frame_buffer: List[Tuple[int, any]], output_dir: str, max_workers: int = 8) -> int:
+    """
+    Write multiple frames to disk in parallel using ThreadPoolExecutor.
+
+    Args:
+        frame_buffer: List of (frame_number, frame_data) tuples
+        output_dir: Directory to save frames
+        max_workers: Maximum number of parallel write threads
+
+    Returns:
+        Number of successfully written frames
+    """
+    if not frame_buffer:
+        return 0
+
+    # Prepare arguments for parallel writes
+    write_args = [(output_dir, frame_num, frame) for frame_num, frame in frame_buffer]
+
+    # Parallel write using ThreadPoolExecutor
+    successful_writes = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        results = executor.map(_write_frame_worker, write_args)
+        successful_writes = sum(1 for success in results if success)
+
+    return successful_writes
 
 
 def extract_frames(video_path: str, output_dir: str = "video_frames",
@@ -63,9 +117,11 @@ def extract_frames(video_path: str, output_dir: str = "video_frames",
 
     logger.info(f"Video metadata: {width}x{height}, {fps} FPS, {total_frames} frames")
     logger.info(f"Frame extraction settings: start={frame_start}, max_frames={max_frames}")
+    logger.info(f"Phase 0 [CPU]: Parallel frame writing with batch size {PHASE0_WRITE_BATCH_SIZE}")
 
     frame_count = 0
     current_frame_number = 1
+    frame_buffer = []  # Buffer for batched writes
 
     try:
         while True:
@@ -83,21 +139,27 @@ def extract_frames(video_path: str, output_dir: str = "video_frames",
                 logger.info(f"Reached maximum frame limit: {max_frames}")
                 break
 
-            # Save frame with zero-padded filename (using original frame number)
-            frame_filename = f"frame_{current_frame_number:06d}.png"
-            frame_path = os.path.join(output_dir, frame_filename)
-
-            success = cv2.imwrite(frame_path, frame)
-            if not success:
-                logger.warning(f"Failed to write frame {current_frame_number}")
-                current_frame_number += 1
-                continue
-
+            # Add frame to buffer
+            frame_buffer.append((current_frame_number, frame.copy()))
             frame_count += 1
             current_frame_number += 1
 
-            if frame_count % 100 == 0:
-                logger.info(f"Extracted {frame_count} frames (current frame: {current_frame_number-1})...")
+            # Flush buffer when it reaches batch size
+            if len(frame_buffer) >= PHASE0_WRITE_BATCH_SIZE:
+                successful_writes = _write_frames_parallel(frame_buffer, output_dir)
+                if successful_writes < len(frame_buffer):
+                    logger.warning(f"Some frames failed to write: {len(frame_buffer) - successful_writes}/{len(frame_buffer)}")
+                frame_buffer.clear()  # Clear buffer to free memory
+
+                if frame_count % 100 == 0:
+                    logger.info(f"Extracted {frame_count} frames (current frame: {current_frame_number-1})...")
+
+        # Flush remaining frames in buffer
+        if frame_buffer:
+            successful_writes = _write_frames_parallel(frame_buffer, output_dir)
+            if successful_writes < len(frame_buffer):
+                logger.warning(f"Some final frames failed to write: {len(frame_buffer) - successful_writes}/{len(frame_buffer)}")
+            frame_buffer.clear()
 
     finally:
         cap.release()

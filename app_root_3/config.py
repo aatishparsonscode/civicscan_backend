@@ -18,6 +18,36 @@ RANSAC_REPROJ_THRESH_FRAC = 0.035  # fraction of min(width, height)
 RANSAC_CONFIDENCE = 0.995
 ALLOW_GAP_FRAMES = 0             # strict pairwise chaining per spec
 
+# =============================================================================
+# GPU BATCH PROCESSING CONFIGURATION (Phases 0-3a)
+# =============================================================================
+
+# Phase 0: Frame Extraction (Batched Disk I/O)
+PHASE0_WRITE_BATCH_SIZE = 64    # Frames to buffer before parallel write (~200MB RAM) - INCREASED for g4dn.2xlarge
+
+# Phase 1: YOLO Inference (GPU Batch Inference)
+PHASE1_FRAME_BATCH_SIZE = 8     # Frames loaded simultaneously (~192MB RAM) - INCREASED for g4dn.2xlarge
+PHASE1_TILE_BATCH_SIZE = 32     # Tiles processed through GPU per batch - INCREASED for T4 16GB VRAM
+PHASE1_AUTO_BATCH_SIZE = True   # Automatically adjust batch size based on GPU memory
+
+# Phase 2: Polygon Cleanup (CPU Parallel Processing)
+PHASE2_NUM_WORKERS = None       # Number of parallel workers (None = CPU count - 2)
+PHASE2_MAX_WORKERS = 8          # Maximum workers (8 vCPUs on g4dn.2xlarge) - UPDATED for instance
+
+# Phase 3a: Feature Extraction (SuperPoint GPU Batching)
+PHASE3A_DETECTOR_AUTO = True         # Auto-select SuperPoint (GPU) or SIFT (CPU)
+PHASE3A_FRAME_BATCH_SIZE = 6        # Frames in memory simultaneously (SuperPoint can handle larger batches) - tuned for g4dn.2xlarge
+PHASE3A_SUPERPOINT_MAX_BATCH = 2     # Max images per SuperPoint forward pass - tuned for 4K on 16GB GPUs
+PHASE3A_SUPERPOINT_MAX_KEYPOINTS = {
+    1.0: 7000,
+    0.75: 6500,
+    0.5: 5000,
+    "default": 10000,
+}  # Per-scale SuperPoint caps to keep batch padding bounded
+PHASE3A_FORCE_DETECTOR = None        # Override detector: "SUPERPOINT", "SIFT", or None (auto)
+
+# =============================================================================
+
 # Scale-relative visual parameters
 POLYGON_BUFFER_FRAC = 0.0005     # fraction of min(width, height) for polygon adjacency
 KEYPOINT_RADIUS_FRAC = 0.002     # fraction of min(width, height) for keypoint circles
@@ -88,18 +118,22 @@ LOCAL_MOTION_MAGNITUDE_RATIO = 10.0     # very loose magnitude constraint (10x m
 LOCAL_RANSAC_MIN_VECTORS = 3            # minimum vectors per region
 
 # Dense optical flow estimation (Phase 3.5)
-DENSE_FLOW_PATCH_SIZE_FRAC = 0.075       # 7.5% x 7.5% patches
-DENSE_FLOW_OVERLAP_FRAC = 0.5            # 50% overlap between patches
+DENSE_FLOW_PATCH_SIZE_FRAC = 0.075        # 7.5% x 7.5% patches (optimized for speed)
+DENSE_FLOW_OVERLAP_FRAC = 0.25            # 25% overlap (optimized for speed)
 DENSE_FLOW_SEARCH_RADIUS_FRAC = 0.10     # 10% search radius for matches
 DENSE_FLOW_MIN_MATCHES = 5               # minimum matches per patch
 DENSE_FLOW_AFFINE_THRESHOLD = 8          # upgrade to affine model threshold
 SPARSE_GRID_SPACING_FRAC = 0.02          # 2% spacing for sparse grid (64px for 4K)
+
+# Phase 3a/3b: Separated feature extraction and matching
+KEYPOINT_FEATURES_DIR = "keypoint_features"
 
 # Output directories
 OUTPUT_DIRS = [
     "video_frames",
     "raw_detections",
     "cleaned_detections",
+    "keypoint_features",  # Phase 3a: cached features
     "keypoint_traces",
     "keypoint_traces/pairs",
     "keypoint_traces/stats",

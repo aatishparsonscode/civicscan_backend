@@ -14,3 +14,6 @@ pydantic
 python-jose[cryptography]
 passlib[bcrypt]
 aiofiles
+boto3
+kornia>=0.7.3
+git+https://github.com/cvg/LightGlue.git

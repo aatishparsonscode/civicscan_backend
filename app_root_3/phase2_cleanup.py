@@ -4,13 +4,16 @@ Phase 2: Polygon cleanup, splitting, merging, and filtering.
 import cv2
 import numpy as np
 import os
-from typing import List, Dict, Any, Tuple
+import multiprocessing as mp
+from typing import List, Dict, Any, Tuple, Optional
 import logging
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from config import (
-    DISCARD_TOP_FRAC, MIN_AREA_FRAC_LARGEST, MIN_AREA_FRAC_FRAME
+    DISCARD_TOP_FRAC, MIN_AREA_FRAC_LARGEST, MIN_AREA_FRAC_FRAME,
+    PHASE2_NUM_WORKERS, PHASE2_MAX_WORKERS
 )
 from schemas import (
     CleanedDetection, DiscardedDetection, CleanedDetectionsFrame,
@@ -271,14 +274,37 @@ def process_frame_cleanup(frame_id: int, raw_detections_dir: str = "raw_detectio
     return len(cleaned_detections), len(discarded_detections)
 
 
-def process_all_frames_cleanup(raw_detections_dir: str = "raw_detections",
-                              output_dir: str = "cleaned_detections") -> Dict[str, Any]:
+def _process_frame_worker(args: Tuple[int, str, str]) -> Tuple[int, int, int]:
     """
-    Process cleanup for all frames.
+    Worker function for parallel frame processing.
+
+    Args:
+        args: Tuple of (frame_id, raw_detections_dir, output_dir)
+
+    Returns:
+        Tuple of (frame_id, cleaned_count, discarded_count)
+    """
+    frame_id, raw_detections_dir, output_dir = args
+    try:
+        cleaned_count, discarded_count = process_frame_cleanup(
+            frame_id, raw_detections_dir, output_dir
+        )
+        return frame_id, cleaned_count, discarded_count
+    except Exception as e:
+        logger.error(f"Error processing frame {frame_id}: {e}")
+        return frame_id, 0, 0
+
+
+def process_all_frames_cleanup(raw_detections_dir: str = "raw_detections",
+                              output_dir: str = "cleaned_detections",
+                              num_workers: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Process cleanup for all frames in parallel.
 
     Args:
         raw_detections_dir: Directory containing raw detection JSON files
         output_dir: Output directory for cleaned detections
+        num_workers: Number of parallel workers (None = auto)
 
     Returns:
         Summary statistics
@@ -303,28 +329,49 @@ def process_all_frames_cleanup(raw_detections_dir: str = "raw_detections",
     if not json_files:
         raise ValueError(f"No frame JSON files found in {raw_detections_dir}")
 
-    logger.info(f"Processing cleanup for {len(json_files)} frames")
+    # Determine number of workers
+    if num_workers is None:
+        num_workers = PHASE2_NUM_WORKERS
+
+    if num_workers is None:
+        # Auto-detect: use all CPUs minus 2 (leave some for system)
+        cpu_count = mp.cpu_count()
+        num_workers = max(1, min(cpu_count - 2, PHASE2_MAX_WORKERS))
+    else:
+        num_workers = min(num_workers, PHASE2_MAX_WORKERS)
+
+    logger.info(f"Phase 2 [CPU]: Processing cleanup for {len(json_files)} frames with {num_workers} parallel workers")
 
     total_cleaned = 0
     total_discarded = 0
     processed_frames = 0
 
-    # Process each frame
-    for frame_id in json_files:
-        try:
-            cleaned_count, discarded_count = process_frame_cleanup(
-                frame_id, raw_detections_dir, output_dir
-            )
-            total_cleaned += cleaned_count
-            total_discarded += discarded_count
-            processed_frames += 1
+    # Prepare worker arguments
+    worker_args = [(frame_id, raw_detections_dir, output_dir) for frame_id in json_files]
 
-            if processed_frames % 10 == 0:
-                logger.info(f"Processed {processed_frames}/{len(json_files)} frames")
+    # Process frames in parallel
+    with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        # Submit all tasks
+        future_to_frame = {
+            executor.submit(_process_frame_worker, args): args[0]
+            for args in worker_args
+        }
 
-        except Exception as e:
-            logger.error(f"Error processing frame {frame_id}: {e}")
-            continue
+        # Collect results as they complete
+        for future in as_completed(future_to_frame):
+            frame_id = future_to_frame[future]
+            try:
+                _, cleaned_count, discarded_count = future.result()
+                total_cleaned += cleaned_count
+                total_discarded += discarded_count
+                processed_frames += 1
+
+                if processed_frames % 10 == 0:
+                    logger.info(f"Processed {processed_frames}/{len(json_files)} frames")
+
+            except Exception as e:
+                logger.error(f"Error collecting result for frame {frame_id}: {e}")
+                continue
 
     # Return summary
     summary = {
@@ -333,7 +380,8 @@ def process_all_frames_cleanup(raw_detections_dir: str = "raw_detections",
         "total_cleaned_detections": total_cleaned,
         "total_discarded_detections": total_discarded,
         "avg_cleaned_per_frame": total_cleaned / max(processed_frames, 1),
-        "discard_rate": total_discarded / max(total_cleaned + total_discarded, 1)
+        "discard_rate": total_discarded / max(total_cleaned + total_discarded, 1),
+        "num_workers": num_workers
     }
 
     logger.info(f"Phase 2 complete: {summary}")

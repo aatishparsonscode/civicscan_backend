@@ -40,13 +40,17 @@ import sys
 from io import BytesIO
 from PIL import Image
 import base64
+import torch
+
+from s3_mirror import mirror_phase_outputs
+from batch_client import get_batch_client
 
 
 
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format='%(asctime)s - %(name)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
@@ -103,6 +107,71 @@ processing_jobs: Dict[str, Dict[str, Any]] = {}
 # Default model path (updated per user's request)
 DEFAULT_MODEL_PATH = "best-16-500-epoch.pt"
 
+_s3_flag = os.environ.get("S3_MIRROR_ENABLED", "0").lower()
+if _s3_flag in {"1", "true", "yes", "on"}:
+    _s3_bucket = os.environ.get("S3_BUCKET")
+    _s3_prefix = os.environ.get("S3_PREFIX", "jobs/")
+    if not _s3_bucket:
+        logger.warning("S3 mirroring enabled but S3_BUCKET is not configured.")
+    else:
+        logger.info("S3 mirroring enabled: bucket=%s prefix=%s", _s3_bucket, _s3_prefix)
+
+# Batch mode configuration
+USE_BATCH_MODE = os.environ.get("USE_BATCH_MODE", "0").lower() in {"1", "true", "yes", "on"}
+if USE_BATCH_MODE:
+    logger.info("🚀 Batch mode ENABLED - Jobs will be submitted to AWS Batch")
+else:
+    logger.info("💻 Local mode - Jobs will run as background tasks")
+
+
+def _resolve_bool_flag(value: Optional[str], default: bool) -> bool:
+    if value is None:
+        return default
+    lowered = value.strip().lower()
+    if lowered in {"", "auto"}:
+        return default
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _resolve_torch_device(pref: Optional[str]) -> str:
+    target = (pref or "auto").strip().lower()
+    if target in {"cpu"}:
+        return "cpu"
+    if target.startswith("cuda") or target == "gpu":
+        if torch.cuda.is_available():
+            return "cuda" if target in {"cuda", "gpu"} else target
+        logger.warning("CUDA requested via %s but torch.cuda.is_available() is False; using CPU", target)
+        return "cpu"
+    if target == "auto" or target == "":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return "cpu"
+
+
+_device_pref_env = os.environ.get("CIVICSCAN_DEVICE", "auto")
+_half_pref_env = os.environ.get("CIVICSCAN_HALF_PRECISION", "auto")
+_keypoint_pref_env = os.environ.get("CIVICSCAN_KEYPOINTS_DEVICE", "auto")
+_keypoint_backend_env = os.environ.get("CIVICSCAN_KEYPOINTS_BACKEND", "SIFT")
+
+TORCH_DEVICE = _resolve_torch_device(_device_pref_env)
+USE_HALF_PRECISION = _resolve_bool_flag(_half_pref_env, default=TORCH_DEVICE.startswith("cuda"))
+USE_CUDA_KEYPOINTS = _resolve_bool_flag(_keypoint_pref_env, default=TORCH_DEVICE.startswith("cuda"))
+KEYPOINTS_BACKEND = _keypoint_backend_env.strip().upper() or "SIFT"
+if KEYPOINTS_BACKEND not in {"SIFT", "AKAZE", "ORB", "SUPERPOINT"}:
+    logger.warning("Unsupported keypoint backend %s; falling back to SIFT", KEYPOINTS_BACKEND)
+    KEYPOINTS_BACKEND = "SIFT"
+
+logger.info(
+    "Computation configuration: torch_device=%s, half_precision=%s, cuda_keypoints=%s, keypoint_backend=%s",
+    TORCH_DEVICE,
+    USE_HALF_PRECISION,
+    USE_CUDA_KEYPOINTS,
+    KEYPOINTS_BACKEND,
+)
+
 
 from coordinate_overlay_service import (
     process_coordinate_overlay,
@@ -124,11 +193,16 @@ def update_job_phase(job_id: str, phase: str, results: Optional[Dict[str, Any]] 
     """
     job = processing_jobs[job_id]
     job["phase"] = phase
-    if results:
+    if results is not None:
         if "results" not in job:
             job["results"] = {}
         job["results"][phase] = results
     save_job_metadata(job_id, job)
+
+    try:
+        mirror_phase_outputs(job_id, job.get("job_dir"), phase, results)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("S3 mirror failed for job %s phase %s: %s", job_id, phase, exc)
 
 
 def save_job_metadata(job_id: str, job_data: Dict[str, Any]) -> None:
@@ -152,7 +226,8 @@ def save_job_metadata(job_id: str, job_data: Dict[str, Any]) -> None:
                 "config": job_data.get("config"),
                 "phase": job_data.get("phase"),
                 "created_at": job_data.get("created_at"),
-                "results": job_data.get("results", {})
+                "results": job_data.get("results", {}),
+                "has_calibration": job_data.get("has_calibration"),
             }
             with open(metadata_path, 'w') as f:
                 json.dump(metadata, f, indent=2)
@@ -263,8 +338,11 @@ def scan_existing_jobs() -> None:
                     "results": {}
                 }
 
+            job_data.setdefault("job_id", job_id)
+
             # Detect current status
             job_data["status"] = detect_job_status(job_dir)
+            job_data.setdefault("results", {})
 
             # Add to memory
             processing_jobs[job_id] = job_data
@@ -463,12 +541,46 @@ async def upload_video(
         "video_path": video_path,
         "job_dir": job_dir,
         "created_at": asyncio.get_event_loop().time(),
+        "job_id": job_id,
         "has_calibration": bool(calib_saved),
     }
     processing_jobs[job_id] = job_data
 
     # Save job metadata to disk
     save_job_metadata(job_id, job_data)
+
+    # If using Batch mode, upload video to S3
+    if USE_BATCH_MODE:
+        try:
+            s3_bucket = os.environ.get("S3_BUCKET", "civicscan-dev-data")
+            s3_prefix = os.environ.get("S3_PREFIX", "jobs").rstrip("/")
+            s3_key = f"{s3_prefix}/{job_id}/input_video.{file_extension}"
+
+            import boto3
+            s3_client = boto3.client('s3')
+            s3_client.upload_file(video_path, s3_bucket, s3_key)
+            logger.info(f"Video uploaded to S3: s3://{s3_bucket}/{s3_key}")
+
+            # Also upload metadata to S3
+            metadata_key = f"{s3_prefix}/{job_id}/metadata.json"
+            s3_client.put_object(
+                Bucket=s3_bucket,
+                Key=metadata_key,
+                Body=json.dumps(job_data, default=str),
+                ContentType='application/json'
+            )
+            logger.info(f"Metadata uploaded to S3: s3://{s3_bucket}/{metadata_key}")
+
+            # Upload calibration file if it exists
+            if calib_saved:
+                calib_path = os.path.join(calib_dir, "papers.json")
+                calib_s3_key = f"{s3_prefix}/{job_id}/calibration/papers.json"
+                s3_client.upload_file(calib_path, s3_bucket, calib_s3_key)
+                logger.info(f"Calibration uploaded to S3: s3://{s3_bucket}/{calib_s3_key}")
+
+        except Exception as e:
+            logger.error(f"Failed to upload to S3: {e}")
+            # Don't fail the upload if S3 fails, job can still run locally
 
     logger.info(f"Video uploaded for job {job_id}: {file.filename} -> {video_path}")
 
@@ -748,10 +860,30 @@ async def start_processing(
     # Save updated job metadata
     save_job_metadata(job_id, job)
 
-    # Start background processing
-    background_tasks.add_task(run_pipeline_background, job_id, config)
+    # Choose processing mode: Batch or Local
+    if USE_BATCH_MODE:
+        # Submit to AWS Batch
+        batch_client = get_batch_client()
+        batch_job_id = batch_client.submit_job(job_id, config.model_dump())
 
-    return {"job_id": job_id, "status": "pending", "message": "Processing started"}
+        if not batch_job_id:
+            raise HTTPException(status_code=500, detail="Failed to submit job to AWS Batch")
+
+        job["batch_job_id"] = batch_job_id
+        job["status"] = "submitted"
+        save_job_metadata(job_id, job)
+
+        return {
+            "job_id": job_id,
+            "batch_job_id": batch_job_id,
+            "status": "submitted",
+            "message": "Job submitted to AWS Batch"
+        }
+    else:
+        # Run locally as background task
+        background_tasks.add_task(run_pipeline_background, job_id, config)
+
+        return {"job_id": job_id, "status": "pending", "message": "Processing started"}
 
 
 async def run_pipeline_background(job_id: str, config: PipelineConfig):
@@ -781,7 +913,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
             # Build the phase execution plan
             phases_order = [
                 "phase0", "phase1", "phase2",
-                "phase3", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8", "phase9", "phase10"
+                "phase3", "phase3a", "phase3b", "phase3_5", "phase4", "phase5", "phase6", "phase6_5", "phase7", "phase8", "phase9", "phase10"
             ]
             if config.start_phase:
                 try:
@@ -814,11 +946,12 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                     frame_start=frame_start,
                     max_frames=max_frames
                 )
-                job["results"]["phase0"] = {
+                phase0_results = {
                     "frame_count": frame_count,
                     "image_size": {"width": width, "height": height},
                     "fps": fps
                 }
+                update_job_phase(job_id, "phase0", phase0_results)
                 logger.info(f"Job {job_id}: Phase 0 complete - {frame_count} frames extracted")
 
             # Phase 1: YOLO Inference
@@ -833,9 +966,11 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                 phase1_results = process_all_frames(
                     frames_dir="video_frames",
                     model_path=model_path,
-                    output_dir="raw_detections"
+                    output_dir="raw_detections",
+                    device=TORCH_DEVICE,
+                    half_precision=USE_HALF_PRECISION,
                 )
-                job["results"]["phase1"] = phase1_results
+                update_job_phase(job_id, "phase1", phase1_results)
                 logger.info(f"Job {job_id}: Phase 1 complete - {phase1_results['total_detections']} detections")
 
             # Phase 2: Polygon Cleanup
@@ -847,20 +982,53 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                     raw_detections_dir="raw_detections",
                     output_dir="cleaned_detections"
                 )
-                job["results"]["phase2"] = phase2_results
+                update_job_phase(job_id, "phase2", phase2_results)
                 logger.info(f"Job {job_id}: Phase 2 complete - {phase2_results['total_cleaned_detections']} cleaned")
 
-            # Phase 3: Keypoint Matching
+            # Phase 3: Keypoint Matching (backward compatibility - runs 3a + 3b inline)
             if should_run("phase3"):
                 logger.info(f"Job {job_id}: Starting Phase 3 - Keypoint Matching")
                 job["phase"] = "phase3"
 
                 phase3_results = process_all_frame_pairs_keypoints(
                     frames_dir="video_frames",
-                    output_dir="keypoint_traces"
+                    output_dir="keypoint_traces",
+                    detector_type=KEYPOINTS_BACKEND,
+                    use_cuda=USE_CUDA_KEYPOINTS,
                 )
-                job["results"]["phase3"] = phase3_results
+                update_job_phase(job_id, "phase3", phase3_results)
                 logger.info(f"Job {job_id}: Phase 3 complete - {phase3_results['total_matches']} matches")
+
+            # Phase 3a: Feature Extraction (GPU-optimized)
+            if should_run("phase3a"):
+                logger.info(f"Job {job_id}: Starting Phase 3a - Feature Extraction")
+                job["phase"] = "phase3a"
+
+                from phase3a_feature_extraction import extract_all_frame_features
+                phase3a_results = extract_all_frame_features(
+                    frames_dir="video_frames",
+                    output_dir="keypoint_features",
+                    detector_type=KEYPOINTS_BACKEND,
+                    use_cuda=USE_CUDA_KEYPOINTS,
+                )
+                update_job_phase(job_id, "phase3a", phase3a_results)
+                logger.info(f"Job {job_id}: Phase 3a complete - {phase3a_results['total_keypoints']} keypoints extracted")
+
+            # Phase 3b: Feature Matching (CPU-friendly)
+            if should_run("phase3b"):
+                logger.info(f"Job {job_id}: Starting Phase 3b - Feature Matching")
+                job["phase"] = "phase3b"
+
+                from phase3b_feature_matching import process_all_frame_pairs_matching
+                phase3b_results = process_all_frame_pairs_matching(
+                    features_dir="keypoint_features",
+                    output_dir="keypoint_traces",
+                    frames_dir="video_frames",
+                    detector_type=KEYPOINTS_BACKEND,
+                    use_cuda=USE_CUDA_KEYPOINTS,
+                )
+                update_job_phase(job_id, "phase3b", phase3b_results)
+                logger.info(f"Job {job_id}: Phase 3b complete - {phase3b_results['total_matches']} matches")
 
             # Phase 3.5: Dense Optical Flow
             if should_run("phase3_5"):
@@ -871,7 +1039,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                     keypoints_dir="keypoint_traces",
                     output_dir="keypoint_traces/dense_flow"
                 )
-                job["results"]["phase3_5"] = phase3_5_results
+                update_job_phase(job_id, "phase3_5", phase3_5_results)
                 logger.info(f"Job {job_id}: Phase 3.5 complete - {phase3_5_results['processed_pairs']} flow fields")
 
             # Compute dense_flow_dir availability once for later phases
@@ -967,7 +1135,7 @@ async def run_pipeline_background(job_id: str, config: PipelineConfig):
                     if isinstance(arb_results, dict) and arb_results.get("arbitration") == "disabled":
                         logger.info("Job %s: Phase 6.5 arbitration disabled by config", job_id)
                     else:
-                        job.setdefault("results", {})["phase6_5"] = arb_results
+                        update_job_phase(job_id, "phase6_5", arb_results)
                         logger.info("Job %s: Phase 6.5 arbitration complete: %s", job_id, arb_results)
                 except Exception as e:
                     logger.warning("Job %s: Phase 6.5 arbitration failed: %s", job_id, e)
@@ -1068,6 +1236,56 @@ async def get_processing_status(job_id: str):
 
     job = processing_jobs[job_id]
 
+    # If using Batch mode and job has a batch_job_id, query AWS Batch for status
+    if USE_BATCH_MODE and "batch_job_id" in job:
+        batch_client = get_batch_client()
+        batch_status = batch_client.get_job_status(job["batch_job_id"])
+
+        if batch_status:
+            # Map Batch or Step Function status to our status
+            batch_state = batch_status["status"]
+            is_step_function = job["batch_job_id"].startswith("arn:aws:states")
+
+            if is_step_function:
+                if batch_state in ["RUNNING"]:
+                    status = "running"
+                    message = "Pipeline orchestration in progress (Step Functions)"
+                elif batch_state in ["SUCCEEDED"]:
+                    status = "completed"
+                    message = "Pipeline completed successfully"
+                elif batch_state in ["FAILED"]:
+                    status = "failed"
+                    message = batch_status.get("statusReason", "Pipeline failed")
+                else:
+                    status = job["status"]
+                    message = job.get("message")
+            else:
+                if batch_state in ["SUBMITTED", "PENDING", "RUNNABLE"]:
+                    status = "pending"
+                    message = f"Queued in AWS Batch ({batch_state})"
+                elif batch_state in ["STARTING", "RUNNING"]:
+                    status = "running"
+                    message = f"Running on GPU ({batch_state})"
+                elif batch_state == "SUCCEEDED":
+                    status = "completed"
+                    message = "Processing completed successfully"
+                elif batch_state == "FAILED":
+                    status = "failed"
+                    message = batch_status.get("statusReason", "Job failed")
+                else:
+                    status = job["status"]
+                    message = job.get("message")
+
+            return ProcessingStatus(
+                job_id=job_id,
+                status=status,
+                phase=job.get("phase"),
+                message=message,
+                results=job.get("results"),
+                error=job.get("error")
+            )
+
+    # Local mode or no batch status available
     return ProcessingStatus(
         job_id=job_id,
         status=job["status"],

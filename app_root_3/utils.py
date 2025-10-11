@@ -7,7 +7,7 @@ import numpy as np
 from shapely.geometry import Polygon, Point
 from shapely.ops import unary_union
 import uuid
-from typing import List, Tuple, Dict, Any
+from typing import List, Tuple, Dict, Any, Optional
 import math
 from config import (
     OUTPUT_DIRS, NEAR_TOL_FRAC, MORPH_KERNEL_FRAC, POLYGON_BUFFER_FRAC,
@@ -1079,6 +1079,37 @@ def apply_tophat_filter(image: np.ndarray, kernel_size: tuple = (7, 21)) -> np.n
     enhanced = cv2.convertScaleAbs(tophat, alpha=2.0, beta=10)
 
     return enhanced
+
+
+def apply_image_filter_variant_gpu(image_gpu: "cv2.cuda_GpuMat", base_filter: str, variant: str,
+                                   params: dict, stream: Optional["cv2.cuda_Stream"] = None) -> Optional["cv2.cuda_GpuMat"]:
+    """GPU-accelerated variant of :func:`apply_image_filter_variant` for simple filters.
+
+    Only a subset of filters have CUDA equivalents; unsupported filters return ``None``
+    so callers can fall back to the CPU implementation.
+    """
+    if not hasattr(cv2, "cuda"):
+        return None
+
+    if base_filter == "original":
+        return image_gpu.clone()
+
+    if base_filter == "clahe":
+        clip_limit = params.get("clip_limit", 3.0)
+        tile_grid_size = params.get("tile_grid_size", (8, 8))
+        clahe = cv2.cuda.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
+        return clahe.apply(image_gpu)
+
+    if base_filter in {"blackhat", "tophat"}:
+        operation = cv2.MORPH_BLACKHAT if base_filter == "blackhat" else cv2.MORPH_TOPHAT
+        kernel_size = params.get("kernel_size", (5, 20))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
+        morph = cv2.cuda.createMorphologyFilter(operation, image_gpu.type(), kernel)
+        dst = cv2.cuda_GpuMat()
+        morph.apply(image_gpu, dst, stream)
+        return dst
+
+    return None
 
 
 def apply_image_filter_variant(image: np.ndarray, base_filter: str, variant: str, params: dict) -> np.ndarray:

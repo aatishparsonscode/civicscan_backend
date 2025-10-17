@@ -9,12 +9,70 @@ from shapely.ops import unary_union
 import uuid
 from typing import List, Tuple, Dict, Any, Optional
 import math
+import logging
 from config import (
     OUTPUT_DIRS, NEAR_TOL_FRAC, MORPH_KERNEL_FRAC, POLYGON_BUFFER_FRAC,
     KEYPOINT_RADIUS_FRAC, POLYGON_THICKNESS_FRAC, FONT_SCALE_BASE,
     RANSAC_REPROJ_THRESH_FRAC, NMS_RADIUS_FRAC, MIN_FEATURES_PER_CELL,
     FILTER_TYPES
 )
+
+logger = logging.getLogger(__name__)
+
+
+_DEBUG_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _ensure_grayscale(image: np.ndarray) -> np.ndarray:
+    """
+    Ensure the image is single-channel grayscale.
+
+    Args:
+        image: Input image, possibly BGR.
+
+    Returns:
+        Grayscale image.
+    """
+    if image.ndim == 3 and image.shape[2] == 3:
+        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return image
+
+
+def _normalize_kernel_tuple(ksize: Any) -> Tuple[int, int]:
+    """
+    Normalize an integer or tuple kernel specification to a valid odd-sized tuple.
+
+    Args:
+        ksize: Kernel size as int or tuple.
+
+    Returns:
+        Tuple[int, int] with odd dimensions (minimum 1).
+    """
+    if isinstance(ksize, int):
+        ksize = (ksize, ksize)
+    if (not isinstance(ksize, tuple)) or len(ksize) != 2:
+        raise ValueError(f"Kernel size must be int or tuple of length 2, got {ksize!r}")
+
+    kx = max(1, int(ksize[0]))
+    ky = max(1, int(ksize[1]))
+
+    if kx % 2 == 0:
+        kx += 1
+    if ky % 2 == 0:
+        ky += 1
+
+    return (kx, ky)
+
+
+def debug_outputs_disabled() -> bool:
+    """Return True when DISABLE_DEBUG_OUTPUTS env flag is enabled."""
+    value = os.environ.get("DISABLE_DEBUG_OUTPUTS", "true")
+    return value.strip().lower() in _DEBUG_TRUE_VALUES
+
+
+def should_save_debug_outputs() -> bool:
+    """Helper for guarding debug imagery writes."""
+    return not debug_outputs_disabled()
 
 
 def create_output_directories():
@@ -178,7 +236,8 @@ def apply_nms_to_keypoints(keypoints: List, nms_radius: int) -> List:
 
 
 def ensure_spatial_distribution(image: np.ndarray, initial_keypoints: List,
-                               grid_cell_frac: float = None, min_features_per_cell: int = None) -> List:
+                               grid_cell_frac: float = None, min_features_per_cell: int = None,
+                               fill_missing: bool = True) -> List:
     """
     Ensure keypoints are spatially distributed across the image using grid cells.
 
@@ -187,6 +246,7 @@ def ensure_spatial_distribution(image: np.ndarray, initial_keypoints: List,
         initial_keypoints: List of initially detected keypoints
         grid_cell_frac: Fraction of image dimension for grid cells (default from config)
         min_features_per_cell: Minimum features per cell (default from config)
+        fill_missing: Whether to synthesize additional keypoints to satisfy the per-cell minimum
 
     Returns:
         List of spatially distributed keypoints
@@ -228,7 +288,7 @@ def ensure_spatial_distribution(image: np.ndarray, initial_keypoints: List,
             filtered_kps = apply_nms_to_keypoints(cell_kps, nms_radius)
 
             # If we don't have enough keypoints in this cell, try to detect more
-            if len(filtered_kps) < min_features_per_cell:
+            if fill_missing and len(filtered_kps) < min_features_per_cell:
                 # Define cell region
                 x_start = i * cell_w
                 y_start = j * cell_h
@@ -715,6 +775,112 @@ def apply_clahe_filter(image: np.ndarray, clip_limit: float = 3.0, tile_grid_siz
     return enhanced
 
 
+def apply_gaussian_filter(image: np.ndarray, ksize: Any = (5, 5), sigma: float = 1.0,
+                          sigma_y: Optional[float] = None) -> np.ndarray:
+    """
+    Apply Gaussian blur with configurable kernel size and sigma.
+
+    Args:
+        image: Input image (grayscale or BGR)
+        ksize: Kernel size (int or tuple)
+        sigma: Sigma value for X direction
+        sigma_y: Optional sigma for Y direction (defaults to sigma)
+
+    Returns:
+        Blurred image
+    """
+    gray = _ensure_grayscale(image)
+    kernel = _normalize_kernel_tuple(ksize)
+    sigma_x = float(sigma)
+    sigma_y_val = float(sigma_y) if sigma_y is not None else sigma_x
+
+    return cv2.GaussianBlur(gray, kernel, sigmaX=sigma_x, sigmaY=sigma_y_val)
+
+
+def apply_sobel_filter(image: np.ndarray, dx: int = 1, dy: int = 0, ksize: int = 3,
+                       scale: float = 1.0) -> np.ndarray:
+    """
+    Apply Sobel derivative filter.
+
+    Args:
+        image: Input image (grayscale or BGR)
+        dx: Order of the derivative x
+        dy: Order of the derivative y
+        ksize: Kernel size (1, 3, 5, or 7)
+        scale: Optional scale factor for the computed derivative
+
+    Returns:
+        Gradient magnitude image (absolute value, 8-bit)
+    """
+    gray = _ensure_grayscale(image)
+    ksize_int = max(1, int(ksize))
+    if ksize_int % 2 == 0:
+        ksize_int += 1
+    if ksize_int not in {1, 3, 5, 7}:
+        ksize_int = 3
+
+    grad = cv2.Sobel(gray, cv2.CV_32F, int(dx), int(dy), ksize=ksize_int, scale=scale)
+    return cv2.convertScaleAbs(grad)
+
+
+def apply_laplacian_filter(image: np.ndarray, ksize: int = 3, scale: float = 1.0) -> np.ndarray:
+    """
+    Apply Laplacian filter to highlight regions of rapid intensity change.
+
+    Args:
+        image: Input image (grayscale or BGR)
+        ksize: Aperture size (must be odd and positive)
+        scale: Optional scale factor applied to the computed Laplacian
+
+    Returns:
+        Laplacian response (absolute value, 8-bit)
+    """
+    gray = _ensure_grayscale(image)
+    ksize_int = max(1, int(ksize))
+    if ksize_int % 2 == 0:
+        ksize_int += 1
+
+    lap = cv2.Laplacian(gray, cv2.CV_32F, ksize=ksize_int, scale=scale)
+    return cv2.convertScaleAbs(lap)
+
+
+def apply_scharr_filter(image: np.ndarray, dx: int = 1, dy: int = 0, scale: float = 1.0) -> np.ndarray:
+    """
+    Apply Scharr operator for precise gradient estimation.
+
+    Args:
+        image: Input image (grayscale or BGR)
+        dx: Order of the derivative x (0 or 1)
+        dy: Order of the derivative y (0 or 1)
+        scale: Optional scale factor for the computed derivative
+
+    Returns:
+        Scharr response (absolute value, 8-bit)
+    """
+    gray = _ensure_grayscale(image)
+    scharr = cv2.Scharr(gray, cv2.CV_32F, int(dx), int(dy), scale=scale)
+    return cv2.convertScaleAbs(scharr)
+
+
+def apply_median_filter(image: np.ndarray, ksize: int = 3) -> np.ndarray:
+    """
+    Apply median filter for salt-and-pepper noise suppression.
+
+    Args:
+        image: Input image (grayscale or BGR)
+        ksize: Aperture linear size (odd integer greater than 1)
+
+    Returns:
+        Median filtered image
+    """
+    gray = _ensure_grayscale(image)
+    ksize_int = max(3, int(ksize))
+    if ksize_int % 2 == 0:
+        ksize_int += 1
+
+    return cv2.medianBlur(gray, ksize_int)
+
+
 def apply_blackhat_filter(image: np.ndarray, kernel_size: tuple = (5, 20)) -> np.ndarray:
     """
     Apply morphological black-hat transform to detect dark linear features (open cracks).
@@ -1081,6 +1247,29 @@ def apply_tophat_filter(image: np.ndarray, kernel_size: tuple = (7, 21)) -> np.n
     return enhanced
 
 
+def _cuda_convert_scale_abs(gpu_mat: "cv2.cuda_GpuMat", stream: Optional["cv2.cuda_Stream"] = None) -> "cv2.cuda_GpuMat":
+    """
+    Convert a CUDA matrix to 8-bit magnitude using convertScaleAbs when available.
+
+    Falls back to CPU conversion when the CUDA helper is not compiled in.
+    """
+    if not hasattr(cv2, "cuda"):
+        raise RuntimeError("CUDA not available for convertScaleAbs operation")
+
+    convert_fn = getattr(cv2.cuda, "convertScaleAbs", None)
+    if convert_fn is not None:
+        dst = cv2.cuda_GpuMat()
+        convert_fn(gpu_mat, dst, stream=stream)
+        return dst
+
+    # Fallback: download to CPU, convert, and upload again
+    cpu_mat = gpu_mat.download()
+    converted = cv2.convertScaleAbs(cpu_mat)
+    dst = cv2.cuda_GpuMat()
+    dst.upload(converted)
+    return dst
+
+
 def apply_image_filter_variant_gpu(image_gpu: "cv2.cuda_GpuMat", base_filter: str, variant: str,
                                    params: dict, stream: Optional["cv2.cuda_Stream"] = None) -> Optional["cv2.cuda_GpuMat"]:
     """GPU-accelerated variant of :func:`apply_image_filter_variant` for simple filters.
@@ -1095,19 +1284,123 @@ def apply_image_filter_variant_gpu(image_gpu: "cv2.cuda_GpuMat", base_filter: st
         return image_gpu.clone()
 
     if base_filter == "clahe":
-        clip_limit = params.get("clip_limit", 3.0)
-        tile_grid_size = params.get("tile_grid_size", (8, 8))
-        clahe = cv2.cuda.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
-        return clahe.apply(image_gpu)
+        create_clahe = getattr(cv2.cuda, "createCLAHE", None)
+        if create_clahe is None:
+            return None
+        try:
+            clip_limit = float(params.get("clip_limit", 3.0))
+            tile_grid_size = params.get("tile_grid_size", (8, 8))
+            if not isinstance(tile_grid_size, tuple) or len(tile_grid_size) != 2:
+                tile_grid_size = (8, 8)
+            clahe = create_clahe(clipLimit=clip_limit, tileGridSize=tile_grid_size)
+            result = cv2.cuda_GpuMat()
+            clahe.apply(image_gpu, result, stream)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU CLAHE filter failed, falling back to CPU: %s", exc)
+            return None
 
     if base_filter in {"blackhat", "tophat"}:
-        operation = cv2.MORPH_BLACKHAT if base_filter == "blackhat" else cv2.MORPH_TOPHAT
-        kernel_size = params.get("kernel_size", (5, 20))
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
-        morph = cv2.cuda.createMorphologyFilter(operation, image_gpu.type(), kernel)
-        dst = cv2.cuda_GpuMat()
-        morph.apply(image_gpu, dst, stream)
-        return dst
+        try:
+            operation = cv2.MORPH_BLACKHAT if base_filter == "blackhat" else cv2.MORPH_TOPHAT
+            kernel_size = params.get("kernel_size", (5, 20))
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
+            morph = cv2.cuda.createMorphologyFilter(operation, image_gpu.type(), kernel)
+            dst = cv2.cuda_GpuMat()
+            morph.apply(image_gpu, dst, stream)
+            return dst
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU %s filter failed, falling back to CPU: %s", base_filter, exc)
+            return None
+
+    if base_filter == "gaussian":
+        create_gaussian = getattr(cv2.cuda, "createGaussianFilter", None)
+        if create_gaussian is None:
+            return None
+        try:
+            kernel = _normalize_kernel_tuple(params.get("ksize", (5, 5)))
+            sigma = float(params.get("sigma", 1.0))
+            sigma_y = float(params.get("sigma_y", sigma))
+            gaussian = create_gaussian(image_gpu.type(), image_gpu.type(), kernel, sigma, sigma_y)
+            dst = cv2.cuda_GpuMat()
+            gaussian.apply(image_gpu, dst, stream)
+            return dst
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU gaussian filter failed, falling back to CPU: %s", exc)
+            return None
+
+    if base_filter == "sobel":
+        create_sobel = getattr(cv2.cuda, "createSobelFilter", None)
+        if create_sobel is None:
+            return None
+        try:
+            dx = int(params.get("dx", 1))
+            dy = int(params.get("dy", 0))
+            ksize = int(params.get("ksize", 3))
+            if ksize % 2 == 0:
+                ksize += 1
+            if ksize not in {1, 3, 5, 7}:
+                ksize = 3
+            sobel = create_sobel(image_gpu.type(), cv2.CV_32F, dx, dy, ksize)
+            grad = cv2.cuda_GpuMat()
+            sobel.apply(image_gpu, grad, stream)
+            return _cuda_convert_scale_abs(grad, stream)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU sobel filter failed, falling back to CPU: %s", exc)
+            return None
+
+    if base_filter == "laplacian":
+        create_laplacian = getattr(cv2.cuda, "createLaplacianFilter", None)
+        if create_laplacian is None:
+            return None
+        try:
+            ksize = int(params.get("ksize", 3))
+            if ksize % 2 == 0:
+                ksize += 1
+            if ksize <= 0:
+                ksize = 3
+            laplace_input = image_gpu
+            if image_gpu.type() != cv2.CV_32F:
+                # CUDA Laplacian requires src and dst types to match; operate in float for precision.
+                laplace_input = image_gpu.convertTo(cv2.CV_32F)
+            lap = create_laplacian(laplace_input.type(), laplace_input.type(), ksize)
+            laplace = cv2.cuda_GpuMat()
+            lap.apply(laplace_input, laplace, stream)
+            return _cuda_convert_scale_abs(laplace, stream)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU laplacian filter failed, falling back to CPU: %s", exc)
+            return None
+
+    if base_filter == "scharr":
+        create_scharr = getattr(cv2.cuda, "createScharrFilter", None)
+        if create_scharr is None:
+            return None
+        try:
+            dx = int(params.get("dx", 1))
+            dy = int(params.get("dy", 0))
+            scharr = create_scharr(image_gpu.type(), cv2.CV_32F, dx, dy)
+            grad = cv2.cuda_GpuMat()
+            scharr.apply(image_gpu, grad, stream)
+            return _cuda_convert_scale_abs(grad, stream)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU scharr filter failed, falling back to CPU: %s", exc)
+            return None
+
+    if base_filter == "median":
+        create_median = getattr(cv2.cuda, "createMedianFilter", None)
+        if create_median is None:
+            return None
+        try:
+            ksize = max(3, int(params.get("ksize", 3)))
+            if ksize % 2 == 0:
+                ksize += 1
+            median = create_median(image_gpu.type(), ksize)
+            dst = cv2.cuda_GpuMat()
+            median.apply(image_gpu, dst, stream)
+            return dst
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GPU median filter failed, falling back to CPU: %s", exc)
+            return None
 
     return None
 
@@ -1118,7 +1411,8 @@ def apply_image_filter_variant(image: np.ndarray, base_filter: str, variant: str
 
     Args:
         image: Input grayscale image
-        base_filter: Base filter type ("original", "lines", "blobs", "sharpening", "clahe", "blackhat")
+        base_filter: Base filter type ("original", "lines", "blobs", "sharpening", "clahe",
+            "gaussian", "sobel", "laplacian", "scharr", "median", "blackhat")
         variant: Variant name ("current", "tight", "wide", etc.)
         params: Dictionary of filter parameters
 
@@ -1135,6 +1429,16 @@ def apply_image_filter_variant(image: np.ndarray, base_filter: str, variant: str
         return apply_sharpening_filter(image, **params)
     elif base_filter == "clahe":
         return apply_clahe_filter(image, **params)
+    elif base_filter == "gaussian":
+        return apply_gaussian_filter(image, **params)
+    elif base_filter == "sobel":
+        return apply_sobel_filter(image, **params)
+    elif base_filter == "laplacian":
+        return apply_laplacian_filter(image, **params)
+    elif base_filter == "scharr":
+        return apply_scharr_filter(image, **params)
+    elif base_filter == "median":
+        return apply_median_filter(image, **params)
     elif base_filter == "blackhat":
         return apply_blackhat_filter(image, **params)
     elif base_filter == "frangi":

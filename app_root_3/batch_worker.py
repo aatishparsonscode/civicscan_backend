@@ -16,12 +16,62 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Any, Iterable, List, Optional, Sequence
 
 import boto3
 from botocore.exceptions import ClientError
+import psutil
+
+
+def _sanitize_module_source(relative_path: str) -> None:
+    """
+    Remove embedded NUL bytes from a Python source file before import.
+    AWS Batch occasionally ends up with UTF-16 encoded copies of our modules,
+    which surface as ValueError: source code string cannot contain null bytes.
+    To keep the worker resilient we strip the NULs and rewrite the file so
+    importlib can compile it normally.
+    """
+    startup_logger = logging.getLogger("batch_worker.startup")
+    module_path = Path(__file__).resolve().parent / relative_path
+
+    try:
+        raw_bytes = module_path.read_bytes()
+    except FileNotFoundError:
+        startup_logger.error("Missing module source during startup: %s", module_path)
+        return
+    except OSError as exc:
+        startup_logger.error("Failed reading %s: %s", module_path, exc)
+        return
+
+    null_count = raw_bytes.count(b"\x00")
+    if null_count == 0:
+        return
+
+    cleaned_bytes = raw_bytes.replace(b"\x00", b"")
+    try:
+        cleaned_text = cleaned_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        startup_logger.error("Could not decode sanitized source for %s: %s", module_path, exc)
+        return
+
+    try:
+        compile(cleaned_text, str(module_path), "exec")
+    except Exception as exc:
+        startup_logger.error("Sanitized source for %s failed to compile: %s", module_path, exc)
+        return
+
+    module_path.write_text(cleaned_text, encoding="utf-8")
+    startup_logger.warning(
+        "Removed %d NUL bytes from %s before import", null_count, module_path.name
+    )
+
+
+# Repair known-problem modules before importing them.
+_sanitize_module_source("phase4_tracking.py")
 
 # Import pipeline modules
 from phase0_extraction import extract_frames
@@ -38,6 +88,7 @@ from phase6_5_arbitration import arbitrate_best_frames
 from phase7_best_video import make_best_frames_video
 from phase8_crack_classification import classify_cracks_phase8
 from phase9_measurement import measure_widths_phase9
+from utils import should_save_debug_outputs
 from phase10_report import generate_phase10_report
 from s3_mirror import mirror_phase_outputs, restore_phase_directory
 
@@ -166,6 +217,98 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _format_bytes(num_bytes: float) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    value = float(num_bytes)
+    for unit in units:
+        if abs(value) < 1024.0:
+            return f"{value:.1f}{unit}"
+        value /= 1024.0
+    return f"{value:.1f}EiB"
+
+
+def log_system_stats(label: str) -> None:
+    """Log CPU, memory, disk, and GPU stats for diagnostics."""
+    try:
+        vm = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        cpu_percent = psutil.cpu_percent(interval=None)
+        logger.info(
+            "[%s] CPU %.1f%% | RAM %s/%s (%.1f%%) | Swap %s/%s (%.1f%%)",
+            label,
+            cpu_percent,
+            _format_bytes(vm.used),
+            _format_bytes(vm.total),
+            vm.percent,
+            _format_bytes(swap.used),
+            _format_bytes(swap.total) if swap.total else "0.0B",
+            swap.percent if swap.total else 0.0,
+        )
+    except Exception as exc:
+        logger.warning("[%s] Failed to gather CPU/memory stats: %s", label, exc)
+
+    try:
+        cwd_usage = psutil.disk_usage(os.getcwd())
+        root_usage = psutil.disk_usage("/")
+        logger.info(
+            "[%s] Disk cwd %s/%s (%.1f%%) | root %s/%s (%.1f%%)",
+            label,
+            _format_bytes(cwd_usage.used),
+            _format_bytes(cwd_usage.total),
+            cwd_usage.percent,
+            _format_bytes(root_usage.used),
+            _format_bytes(root_usage.total),
+            root_usage.percent,
+        )
+    except Exception as exc:
+        logger.warning("[%s] Failed to gather disk stats: %s", label, exc)
+
+    try:
+        df_proc = subprocess.run(
+            ["df", "-h"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        df_output = df_proc.stdout.strip()
+        if df_output:
+            for line in df_output.splitlines():
+                logger.info("[%s] df -h | %s", label, line)
+    except Exception as exc:
+        logger.warning("[%s] Failed to run df -h: %s", label, exc)
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            device_index = torch.cuda.current_device()
+            props = torch.cuda.get_device_properties(device_index)
+            allocated = torch.cuda.memory_allocated(device_index)
+            reserved = torch.cuda.memory_reserved(device_index)
+            total = props.total_memory
+            logger.info(
+                "[%s] GPU %s (%d) memory alloc %s | reserved %s | total %s",
+                label,
+                props.name,
+                device_index,
+                _format_bytes(allocated),
+                _format_bytes(reserved),
+                _format_bytes(total),
+            )
+    except Exception as exc:
+        logger.warning("[%s] Failed to gather GPU stats: %s", label, exc)
+
+
+@contextmanager
+def phase_resource_logging(phase_name: str):
+    label_prefix = phase_name.strip().lower()
+    log_system_stats(f"{label_prefix}-before")
+    try:
+        yield
+    finally:
+        log_system_stats(f"{label_prefix}-after")
+
+
 def get_env_config() -> Dict[str, Any]:
     """Get configuration from environment variables."""
     device_pref = os.environ.get("CIVICSCAN_DEVICE", "cuda").lower()
@@ -189,6 +332,8 @@ def get_env_config() -> Dict[str, Any]:
         logger.warning(f"Unsupported keypoint backend {keypoints_backend}; falling back to SIFT")
         keypoints_backend = "SIFT"
 
+    debug_outputs_enabled = should_save_debug_outputs()
+
     return {
         "device": device,
         "half_precision": half_precision,
@@ -197,6 +342,7 @@ def get_env_config() -> Dict[str, Any]:
         "s3_bucket": os.environ.get("S3_BUCKET", "civicscan-dev-data"),
         "s3_prefix": os.environ.get("S3_PREFIX", "jobs"),
         "aws_region": os.environ.get("AWS_REGION", "us-west-2"),
+        "debug_outputs_enabled": debug_outputs_enabled,
     }
 
 
@@ -329,6 +475,7 @@ def run_pipeline(
     logger.info(f"Starting pipeline for job {job_id}")
     logger.info(f"Device: {env_config['device']}, Half precision: {env_config['half_precision']}")
     logger.info(f"Keypoints: {env_config['keypoints_backend']} (CUDA: {env_config['use_cuda_keypoints']})")
+    logger.info("Debug outputs: %s", "enabled" if env_config['debug_outputs_enabled'] else "disabled")
 
     # Change to job directory
     original_cwd = os.getcwd()
@@ -348,192 +495,200 @@ def run_pipeline(
 
         # Phase 0: Frame Extraction
         if "phase0" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 0 - Frame Extraction")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase0")
+            with phase_resource_logging("phase0"):
+                logger.info(f"Job {job_id}: Starting Phase 0 - Frame Extraction")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase0")
 
-            frame_count, (width, height), fps = extract_frames(
-                str(video_path), "video_frames",
-                frame_start=frame_start,
-                max_frames=max_frames
-            )
-            phase0_results = {
-                "frame_count": frame_count,
-                "image_size": {"width": width, "height": height},
-                "fps": fps
-            }
-            results["phase0"] = phase0_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase0", phase0_results)
-            logger.info(f"Job {job_id}: Phase 0 complete - {frame_count} frames extracted")
+                frame_count, (width, height), fps = extract_frames(
+                    str(video_path), "video_frames",
+                    frame_start=frame_start,
+                    max_frames=max_frames
+                )
+                phase0_results = {
+                    "frame_count": frame_count,
+                    "image_size": {"width": width, "height": height},
+                    "fps": fps
+                }
+                results["phase0"] = phase0_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase0", phase0_results)
+                logger.info(f"Job {job_id}: Phase 0 complete - {frame_count} frames extracted")
 
         # Phase 1: YOLO Inference
         if "phase1" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 1 - YOLO Inference")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase1")
+            with phase_resource_logging("phase1"):
+                logger.info(f"Job {job_id}: Starting Phase 1 - YOLO Inference")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase1")
 
-            phase1_results = process_all_frames(
-                frames_dir="video_frames",
-                model_path=str(abs_model_path),
-                output_dir="raw_detections",
-                device=env_config['device'],
-                half_precision=env_config['half_precision'],
-            )
-            results["phase1"] = phase1_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase1", phase1_results)
-            logger.info(f"Job {job_id}: Phase 1 complete - {phase1_results['total_detections']} detections")
+                phase1_results = process_all_frames(
+                    frames_dir="video_frames",
+                    model_path=str(abs_model_path),
+                    output_dir="raw_detections",
+                    device=env_config['device'],
+                    half_precision=env_config['half_precision'],
+                )
+                results["phase1"] = phase1_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase1", phase1_results)
+                logger.info(f"Job {job_id}: Phase 1 complete - {phase1_results['total_detections']} detections")
 
         # Phase 2: Polygon Cleanup
         if "phase2" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 2 - Polygon Cleanup")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase2")
+            with phase_resource_logging("phase2"):
+                logger.info(f"Job {job_id}: Starting Phase 2 - Polygon Cleanup")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase2")
 
-            phase2_results = process_all_frames_cleanup(
-                raw_detections_dir="raw_detections",
-                output_dir="cleaned_detections"
-            )
-            results["phase2"] = phase2_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase2", phase2_results)
-            logger.info(f"Job {job_id}: Phase 2 complete - {phase2_results['total_cleaned_detections']} cleaned")
+                phase2_results = process_all_frames_cleanup(
+                    raw_detections_dir="raw_detections",
+                    output_dir="cleaned_detections"
+                )
+                results["phase2"] = phase2_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase2", phase2_results)
+                logger.info(f"Job {job_id}: Phase 2 complete - {phase2_results['total_cleaned_detections']} cleaned")
 
         # Phase 3a: Feature Extraction (GPU-optimized)
         if "phase3a" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 3a - Feature Extraction")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase3a")
+            with phase_resource_logging("phase3a"):
+                logger.info(f"Job {job_id}: Starting Phase 3a - Feature Extraction")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase3a")
 
-            phase3a_results = extract_all_frame_features(
-                frames_dir="video_frames",
-                output_dir="keypoint_features",
-                detector_type=env_config['keypoints_backend'],
-                use_cuda=env_config['use_cuda_keypoints'],
-            )
-            results["phase3a"] = phase3a_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase3a", phase3a_results)
-            logger.info(f"Job {job_id}: Phase 3a complete - {phase3a_results['total_keypoints']} keypoints extracted")
+                phase3a_results = extract_all_frame_features(
+                    frames_dir="video_frames",
+                    output_dir="keypoint_features",
+                    detector_type=env_config['keypoints_backend'],
+                    use_cuda=env_config['use_cuda_keypoints'],
+                )
+                results["phase3a"] = phase3a_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase3a", phase3a_results)
+                logger.info(f"Job {job_id}: Phase 3a complete - {phase3a_results['total_keypoints']} keypoints extracted")
 
         # Phase 3b: Feature Matching (CPU-friendly)
         if "phase3b" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 3b - Feature Matching")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase3b")
+            with phase_resource_logging("phase3b"):
+                logger.info(f"Job {job_id}: Starting Phase 3b - Feature Matching")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase3b")
 
-            phase3b_results = process_all_frame_pairs_matching(
-                features_dir="keypoint_features",
-                output_dir="keypoint_traces",
-                frames_dir="video_frames",
-                detector_type=env_config['keypoints_backend'],
-                use_cuda=env_config['use_cuda_keypoints'],
-            )
-            results["phase3b"] = phase3b_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase3b", phase3b_results)
-            logger.info(f"Job {job_id}: Phase 3b complete - {phase3b_results['total_matches']} matches")
+                phase3b_results = process_all_frame_pairs_matching(
+                    features_dir="keypoint_features",
+                    output_dir="keypoint_traces",
+                    frames_dir="video_frames",
+                    detector_type=env_config['keypoints_backend'],
+                    use_cuda=env_config['use_cuda_keypoints'],
+                )
+                results["phase3b"] = phase3b_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase3b", phase3b_results)
+                logger.info(f"Job {job_id}: Phase 3b complete - {phase3b_results['total_matches']} matches")
 
         # Phase 3.5: Dense Optical Flow
         if "phase3_5" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 3.5 - Dense Optical Flow")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase3_5")
+            with phase_resource_logging("phase3_5"):
+                logger.info(f"Job {job_id}: Starting Phase 3.5 - Dense Optical Flow")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase3_5")
 
-            phase3_5_results = process_all_frames_dense_flow(
-                keypoints_dir="keypoint_traces",
-                output_dir="keypoint_traces/dense_flow"
-            )
-            results["phase3_5"] = phase3_5_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase3_5", phase3_5_results)
-            logger.info(f"Job {job_id}: Phase 3.5 complete")
+                phase3_5_results = process_all_frames_dense_flow(
+                    keypoints_dir="keypoint_traces",
+                    output_dir="keypoint_traces/dense_flow"
+                )
+                results["phase3_5"] = phase3_5_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase3_5", phase3_5_results)
+                logger.info(f"Job {job_id}: Phase 3.5 complete")
 
         dense_flow_dir = "keypoint_traces/dense_flow" if os.path.exists("keypoint_traces/dense_flow") else None
 
         # Phase 4: Tracking
         if "phase4" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 4 - Tracking")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase4")
+            with phase_resource_logging("phase4"):
+                logger.info(f"Job {job_id}: Starting Phase 4 - Tracking")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase4")
 
-            phase4_results = track_cracks_across_frames(
-                frames_dir="video_frames",
-                cleaned_dir="cleaned_detections",
-                keypoints_dir="keypoint_traces",
-                output_dir="tracks",
-                dense_flow_dir=dense_flow_dir
-            )
-            results["phase4"] = phase4_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase4", phase4_results)
-            logger.info(f"Job {job_id}: Phase 4 complete - {phase4_results['total_tracks']} tracks")
+                phase4_results = track_cracks_across_frames(
+                    frames_dir="video_frames",
+                    cleaned_dir="cleaned_detections",
+                    keypoints_dir="keypoint_traces",
+                    output_dir="tracks",
+                    dense_flow_dir=dense_flow_dir
+                )
+                results["phase4"] = phase4_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase4", phase4_results)
+                logger.info(f"Job {job_id}: Phase 4 complete - {phase4_results['total_tracks']} tracks")
 
         # Phase 5: Track Merging
         if "phase5" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 5 - Track Merging")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase5")
+            with phase_resource_logging("phase5"):
+                logger.info(f"Job {job_id}: Starting Phase 5 - Track Merging")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase5")
 
-            phase5_results = merge_fragmented_tracks(
-                tracks_dir="tracks",
-                frames_dir="video_frames",
-                dense_flow_dir=dense_flow_dir,
-                output_tracks_dir="tracks_post_merge"
-            )
-            results["phase5"] = phase5_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase5", phase5_results)
-            logger.info(f"Job {job_id}: Phase 5 complete - {phase5_results.get('final_track_count', 0)} merged tracks")
+                phase5_results = merge_fragmented_tracks(
+                    tracks_dir="tracks",
+                    frames_dir="video_frames",
+                    dense_flow_dir=dense_flow_dir,
+                    output_tracks_dir="tracks_post_merge"
+                )
+                results["phase5"] = phase5_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase5", phase5_results)
+                logger.info(f"Job {job_id}: Phase 5 complete - {phase5_results.get('final_track_count', 0)} merged tracks")
 
-        # Generate overlays for merged tracks to mirror app flow
-        if "phase5" in phase_set:
-            try:
-                tracker_post = CrackTracker()
-                loaded_count = tracker_post.load_tracks_from_directory("tracks_post_merge")
-                if loaded_count > 0:
-                    tracker_post.generate_track_overlays(
-                        frames_dir="video_frames",
-                        output_dir="tracks_post_merge",
-                        cleaned_dir="cleaned_detections",
-                        dense_flow_dir=None,
-                    )
-                    logger.info("Job %s: Generated post-merge track overlays in tracks_post_merge", job_id)
-                else:
-                    logger.warning("Job %s: No tracks loaded for post-merge overlays", job_id)
-            except Exception as exc:
-                logger.warning("Job %s: Failed to generate post-merge overlays: %s", job_id, exc)
-
-            try:
-                if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2"):
-                    tracker_post2 = CrackTracker()
-                    loaded_count2 = tracker_post2.load_tracks_from_directory("tracks_post_merge_2")
-                    if loaded_count2 > 0:
-                        tracker_post2.generate_track_overlays(
+                # Generate overlays for merged tracks to mirror app flow
+                try:
+                    tracker_post = CrackTracker()
+                    loaded_count = tracker_post.load_tracks_from_directory("tracks_post_merge")
+                    if loaded_count > 0:
+                        tracker_post.generate_track_overlays(
                             frames_dir="video_frames",
-                            output_dir="tracks_post_merge_2",
+                            output_dir="tracks_post_merge",
                             cleaned_dir="cleaned_detections",
                             dense_flow_dir=None,
                         )
-                        logger.info("Job %s: Generated projection-merge overlays in tracks_post_merge_2", job_id)
+                        logger.info("Job %s: Generated post-merge track overlays in tracks_post_merge", job_id)
                     else:
-                        logger.warning("Job %s: No tracks loaded for projection-merge overlays", job_id)
-            except Exception as exc:
-                logger.warning("Job %s: Failed to generate tracks_post_merge_2 overlays: %s", job_id, exc)
+                        logger.warning("Job %s: No tracks loaded for post-merge overlays", job_id)
+                except Exception as exc:
+                    logger.warning("Job %s: Failed to generate post-merge overlays: %s", job_id, exc)
+
+                try:
+                    if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2"):
+                        tracker_post2 = CrackTracker()
+                        loaded_count2 = tracker_post2.load_tracks_from_directory("tracks_post_merge_2")
+                        if loaded_count2 > 0:
+                            tracker_post2.generate_track_overlays(
+                                frames_dir="video_frames",
+                                output_dir="tracks_post_merge_2",
+                                cleaned_dir="cleaned_detections",
+                                dense_flow_dir=None,
+                            )
+                            logger.info("Job %s: Generated projection-merge overlays in tracks_post_merge_2", job_id)
+                        else:
+                            logger.warning("Job %s: No tracks loaded for projection-merge overlays", job_id)
+                except Exception as exc:
+                    logger.warning("Job %s: Failed to generate tracks_post_merge_2 overlays: %s", job_id, exc)
 
         # Phase 6: Best Frame Selection
         if "phase6" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 6 - Best Frame Selection")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase6")
+            with phase_resource_logging("phase6"):
+                logger.info(f"Job {job_id}: Starting Phase 6 - Best Frame Selection")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase6")
 
-            tracks_dir_for_phase6 = (
-                "tracks_post_merge_2"
-                if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2")
-                else "tracks_post_merge"
-            )
+                tracks_dir_for_phase6 = (
+                    "tracks_post_merge_2"
+                    if os.path.exists("tracks_post_merge_2") and os.listdir("tracks_post_merge_2")
+                    else "tracks_post_merge"
+                )
 
-            phase6_results = select_best_frames(
-                tracks_dir=tracks_dir_for_phase6,
-                frames_dir="video_frames",
-                output_dir="phase6_best_frames"
-            )
-            results["phase6"] = phase6_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase6", phase6_results)
-            logger.info(f"Job {job_id}: Phase 6 complete")
+                phase6_results = select_best_frames(
+                    tracks_dir=tracks_dir_for_phase6,
+                    frames_dir="video_frames",
+                    output_dir="phase6_best_frames"
+                )
+                results["phase6"] = phase6_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase6", phase6_results)
+                logger.info(f"Job {job_id}: Phase 6 complete")
         else:
             tracks_dir_for_phase6 = (
                 "tracks_post_merge_2"
@@ -543,79 +698,84 @@ def run_pipeline(
 
         # Phase 6.5: Best Frame Arbitration
         if "phase6_5" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 6.5 - Best Frame Arbitration")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase6_5")
+            with phase_resource_logging("phase6_5"):
+                logger.info(f"Job {job_id}: Starting Phase 6.5 - Best Frame Arbitration")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase6_5")
 
-            phase6_5_results = arbitrate_best_frames(
-                phase6_dir="phase6_best_frames",
-                tracks_dir=tracks_dir_for_phase6,
-                frames_dir="video_frames",
-                output_dir="phase6_arbitrated_frames"
-            )
-            results["phase6_5"] = phase6_5_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase6_5", phase6_5_results)
-            logger.info(f"Job {job_id}: Phase 6.5 complete")
+                phase6_5_results = arbitrate_best_frames(
+                    phase6_dir="phase6_best_frames",
+                    tracks_dir=tracks_dir_for_phase6,
+                    frames_dir="video_frames",
+                    output_dir="phase6_arbitrated_frames"
+                )
+                results["phase6_5"] = phase6_5_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase6_5", phase6_5_results)
+                logger.info(f"Job {job_id}: Phase 6.5 complete")
 
         # Phase 7: Best Video
         if "phase7" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 7 - Best Video")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase7")
+            with phase_resource_logging("phase7"):
+                logger.info(f"Job {job_id}: Starting Phase 7 - Best Video")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase7")
 
-            phase7_results = make_best_frames_video(
-                phase6_dir="phase6_best_frames",
-                frames_dir="video_frames",
-                output_dir="phase7_best_video"
-            )
-            results["phase7"] = phase7_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase7", phase7_results)
-            logger.info(f"Job {job_id}: Phase 7 complete")
+                phase7_results = make_best_frames_video(
+                    phase6_dir="phase6_best_frames",
+                    frames_dir="video_frames",
+                    output_dir="phase7_best_video"
+                )
+                results["phase7"] = phase7_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase7", phase7_results)
+                logger.info(f"Job {job_id}: Phase 7 complete")
 
         # Phase 8: Crack Classification
         if "phase8" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 8 - Crack Classification")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase8")
+            with phase_resource_logging("phase8"):
+                logger.info(f"Job {job_id}: Starting Phase 8 - Crack Classification")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase8")
 
-            phase8_results = classify_cracks_phase8(
-                phase6_5_dir="phase6_arbitrated_frames",
-                frames_dir="video_frames",
-                output_dir="phase8_crack_classification"
-            )
-            results["phase8"] = phase8_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase8", phase8_results)
-            logger.info(f"Job {job_id}: Phase 8 complete")
+                phase8_results = classify_cracks_phase8(
+                    phase6_5_dir="phase6_arbitrated_frames",
+                    frames_dir="video_frames",
+                    output_dir="phase8_crack_classification"
+                )
+                results["phase8"] = phase8_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase8", phase8_results)
+                logger.info(f"Job {job_id}: Phase 8 complete")
 
         # Phase 9: Width Measurement
         if "phase9" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 9 - Width Measurement")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase9")
+            with phase_resource_logging("phase9"):
+                logger.info(f"Job {job_id}: Starting Phase 9 - Width Measurement")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase9")
 
-            phase9_results = measure_widths_phase9(
-                phase8_dir="phase8_crack_classification",
-                calib_dir="calibration",
-                output_dir="phase9_measurements"
-            )
-            results["phase9"] = phase9_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase9", phase9_results)
-            logger.info(f"Job {job_id}: Phase 9 complete")
+                phase9_results = measure_widths_phase9(
+                    phase8_dir="phase8_crack_classification",
+                    calib_dir="calibration",
+                    output_dir="phase9_measurements"
+                )
+                results["phase9"] = phase9_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase9", phase9_results)
+                logger.info(f"Job {job_id}: Phase 9 complete")
 
         # Phase 10: Report Generation
         if "phase10" in phase_set:
-            logger.info(f"Job {job_id}: Starting Phase 10 - Report Generation")
-            update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
-                                 "running", phase="phase10")
+            with phase_resource_logging("phase10"):
+                logger.info(f"Job {job_id}: Starting Phase 10 - Report Generation")
+                update_job_status_s3(env_config['s3_bucket'], job_id, env_config['s3_prefix'],
+                                     "running", phase="phase10")
 
-            phase10_results = generate_phase10_report(
-                phase9_dir="phase9_measurements",
-                frames_dir="video_frames",
-                output_dir="phase10_report"
-            )
-            results["phase10"] = phase10_results
-            mirror_phase_outputs(job_id, str(job_dir), "phase10", phase10_results)
-            logger.info(f"Job {job_id}: Phase 10 complete")
+                phase10_results = generate_phase10_report(
+                    phase9_dir="phase9_measurements",
+                    frames_dir="video_frames",
+                    output_dir="phase10_report"
+                )
+                results["phase10"] = phase10_results
+                mirror_phase_outputs(job_id, str(job_dir), "phase10", phase10_results)
+                logger.info(f"Job {job_id}: Phase 10 complete")
 
         logger.info(f"Pipeline complete for job {job_id}")
         return results
@@ -644,6 +804,8 @@ def main():
     except ValueError as exc:
         logger.error("Invalid phase selection: %s", exc)
         sys.exit(2)
+
+    logger.info("Debug outputs enabled: %s", "yes" if should_save_debug_outputs() else "no")
 
     phases_to_restore = _phases_to_restore(phases_to_run)
     logger.info("Requested phases: %s", ", ".join(phases_to_run))

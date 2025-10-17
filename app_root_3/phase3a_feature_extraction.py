@@ -24,6 +24,7 @@ from config import (
     PHASE3A_DETECTOR_AUTO, PHASE3A_FRAME_BATCH_SIZE,
     PHASE3A_SUPERPOINT_MAX_BATCH, PHASE3A_FORCE_DETECTOR
 )
+from utils import should_save_debug_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -323,8 +324,7 @@ def extract_all_frame_features(
     detector_type = detector_type.upper()
 
     # Check if debug outputs should be disabled (for performance)
-    disable_debug = os.environ.get("DISABLE_DEBUG_OUTPUTS", "true").lower() == "true"
-    save_debug_images = not disable_debug
+    save_debug_images = should_save_debug_outputs()
 
     logger.info("Detector: %s, CUDA: %s, Debug outputs: %s",
                 detector_type, use_cuda, "enabled" if save_debug_images else "disabled")
@@ -365,6 +365,7 @@ def extract_all_frame_features(
     # Stream through frames in batches
     for batch_start in range(0, len(frame_files), batch_size):
         batch_ids = frame_files[batch_start:batch_start+batch_size]
+        logger.debug("Processing batch starting at frame %d, batch_ids: %s", batch_start, batch_ids)
 
         try:
             # Load batch as grayscale
@@ -373,11 +374,33 @@ def extract_all_frame_features(
 
             for frame_id in batch_ids:
                 frame_path = os.path.join(frames_dir, f"frame_{frame_id:06d}.png")
+
+                # Check if file exists
+                if not os.path.exists(frame_path):
+                    logger.error("Frame file does not exist: %s", frame_path)
+                    continue
+
+                # Check file size
+                file_size = os.path.getsize(frame_path)
+                if file_size == 0:
+                    logger.error("Frame file is empty (0 bytes): %s", frame_path)
+                    continue
+
+                logger.debug("Loading frame %d from %s (size: %d bytes)", frame_id, frame_path, file_size)
                 image = cv2.imread(frame_path, cv2.IMREAD_GRAYSCALE)
 
                 if image is None:
-                    logger.warning("Failed to load frame: %s", frame_path)
+                    logger.error("cv2.imread returned None for frame %d at path: %s", frame_id, frame_path)
                     continue
+
+                # Validate image properties
+                if image.size == 0:
+                    logger.error("Frame %d loaded but has size 0: shape=%s, dtype=%s",
+                               frame_id, image.shape, image.dtype)
+                    continue
+
+                logger.debug("Frame %d loaded successfully: shape=%s, dtype=%s, size=%d pixels, min=%d, max=%d",
+                           frame_id, image.shape, image.dtype, image.size, image.min(), image.max())
 
                 batch_images.append(image)
                 valid_batch_ids.append(frame_id)
@@ -405,12 +428,27 @@ def extract_all_frame_features(
                         matcher,
                     )
 
+                    # Validate all images before batch processing
+                    logger.debug("Validating %d images before SuperPoint batch processing", len(chunk_images))
+                    for idx, (img, fid) in enumerate(zip(chunk_images, chunk_ids)):
+                        if img is None:
+                            logger.error("Image %d (frame_id=%d) is None before batch processing!", idx, fid)
+                        elif img.size == 0:
+                            logger.error("Image %d (frame_id=%d) has size 0 before batch processing: shape=%s",
+                                       idx, fid, img.shape)
+                        else:
+                            logger.debug("Image %d (frame_id=%d) valid: shape=%s, dtype=%s, size=%d, min=%d, max=%d",
+                                       idx, fid, img.shape, img.dtype, img.size, img.min(), img.max())
+
                     try:
+                        logger.info("Calling detect_multiscale_features_batch for frames %s (save_scale_images=%s)",
+                                  chunk_ids, save_debug_images)
                         raw_features_batch = matcher.detect_multiscale_features_batch(
                             chunk_images,
                             frame_ids=chunk_ids,
                             save_scale_images=save_debug_images,
                         )
+                        logger.info("detect_multiscale_features_batch completed successfully for frames %s", chunk_ids)
                     except RuntimeError as e:
                         err_msg = str(e)
                         if "out of memory" in err_msg.lower():
@@ -428,7 +466,7 @@ def extract_all_frame_features(
                                         pass
                             if current_chunk_size == 1:
                                 raise
-                            current_chunk_size = max(1, current_chunk_size // 2)
+                            current_chunk_size = max(1, current_chunk_size - 1)
                             logger.info(
                                 "Reducing SuperPoint batch size to %d and retrying",
                                 current_chunk_size,

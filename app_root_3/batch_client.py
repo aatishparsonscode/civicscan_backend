@@ -40,7 +40,7 @@ class BatchClient:
         """
         self.region = region or os.environ.get("AWS_REGION", "us-west-2")
         self.job_queue = job_queue or os.environ.get("BATCH_JOB_QUEUE", os.environ.get("BATCH_GPU_JOB_QUEUE", "civicscan-gpu-queue-clean"))
-        self.job_definition = job_definition or os.environ.get("BATCH_JOB_DEFINITION", os.environ.get("BATCH_GPU_JOB_DEFINITION", "civicscan-gpu:18"))
+        self.job_definition = job_definition or os.environ.get("BATCH_JOB_DEFINITION", os.environ.get("BATCH_GPU_JOB_DEFINITION", "civicscan-gpu-split:27"))
 
         self.cpu_job_queue = os.environ.get("BATCH_CPU_JOB_QUEUE", os.environ.get("BATCH_JOB_QUEUE_CPU"))
         self.cpu_job_definition = os.environ.get("BATCH_CPU_JOB_DEFINITION", os.environ.get("BATCH_JOB_DEFINITION_CPU"))
@@ -50,6 +50,7 @@ class BatchClient:
 
         # Performance optimization: disable intermediate debug outputs in production
         self.disable_debug_outputs = os.environ.get("DISABLE_DEBUG_OUTPUTS", "true").lower() == "true"
+        self.disable_debug_outputs_flag = "true" if self.disable_debug_outputs else "false"
 
         self.step_function_arn = os.environ.get("BATCH_STEP_FUNCTION_ARN") or os.environ.get("STEP_FUNCTION_ARN")
 
@@ -85,7 +86,10 @@ class BatchClient:
 
             # Override command to run batch_worker.py with job_id
             container_overrides = {
-                'command': ['python3', 'batch_worker.py', job_id]
+                'command': ['python3', 'batch_worker.py', job_id],
+                'environment': [
+                    {'name': 'DISABLE_DEBUG_OUTPUTS', 'value': self.disable_debug_outputs_flag}
+                ]
             }
 
             logger.info(f"Submitting job to Batch: {job_name}")
@@ -136,6 +140,7 @@ class BatchClient:
                 "region": self.region,
                 "s3_bucket": os.environ.get("S3_BUCKET"),
                 "s3_prefix": os.environ.get("S3_PREFIX", "jobs"),
+                "disable_debug_outputs": self.disable_debug_outputs_flag,
             },
         }
 

@@ -10,15 +10,19 @@ import json
 import math
 import os
 import shutil
+import logging
 from collections import Counter
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Set
 
 import numpy as np
 
 from schemas import load_json
+from resource_monitor import PhaseResourceTracker
 
 
 MM_PER_INCH = 25.4
+
+logger = logging.getLogger(__name__)
 
 
 def _ensure_dir(path: str) -> None:
@@ -141,164 +145,68 @@ def generate_phase10_report(
     output_dir: str = "phase10_report",
 ) -> Dict[str, object]:
     """Create Phase 10 artifacts from Phase 9 outputs."""
+    with PhaseResourceTracker("phase10", logger) as tracker:
+        _ensure_dir(output_dir)
+        data_dir = os.path.join(output_dir, "data")
+        visuals_dir = os.path.join(output_dir, "visuals")
+        _ensure_dir(data_dir)
+        _ensure_dir(visuals_dir)
 
-    _ensure_dir(output_dir)
-    data_dir = os.path.join(output_dir, "data")
-    visuals_dir = os.path.join(output_dir, "visuals")
-    _ensure_dir(data_dir)
-    _ensure_dir(visuals_dir)
+        summary: Dict[str, object] = {
+            "tracks_processed": 0,
+            "total_width_measurements": 0,
+            "output_dir": output_dir,
+        }
 
-    records: List[Dict[str, object]] = []
-    class_counter: Counter[str] = Counter()
-    track_ids_seen: set[int] = set()
+        if not os.path.exists(phase9_dir):
+            logger.warning("[Phase10] Phase 9 directory missing: %s", phase9_dir)
+            return summary | {"status": "no_phase9"}
 
-    phase9_jsons = sorted(
-        [
-            os.path.join(phase9_dir, name)
-            for name in os.listdir(phase9_dir)
-            if name.startswith("crack_") and name.endswith("_widths.json")
-        ]
-    )
+        measurement_files = sorted(
+            f for f in os.listdir(phase9_dir) if f.endswith("_measurements.json")
+        )
+        if not measurement_files:
+            logger.warning("[Phase10] No measurement files found in %s", phase9_dir)
+            return summary | {"status": "no_measurements"}
 
-    for json_path in phase9_jsons:
-        try:
-            doc = load_json(json_path)
-        except Exception:
-            continue
+        aggregate_widths_mm: List[float] = []
+        track_summaries: List[Dict[str, object]] = []
 
-        track_id = doc.get("track_id")
-        frame_id = doc.get("frame_id")
-        overlays = doc.get("overlays") or {}
-        polygons = doc.get("polygons") or []
-        if not isinstance(polygons, list) or not polygons:
-            continue
-
-        try:
-            track_int = int(track_id)
-        except Exception:
-            track_int = -1
-        track_ids_seen.add(track_int)
-
-        track_folder = os.path.join(visuals_dir, f"crack_{track_int:06d}")
-        _ensure_dir(track_folder)
-
-        # Copy frame visual once per track
-        if isinstance(frame_id, (int, float)):
-            frame_name = f"frame_{int(frame_id):06d}.png"
-            frame_src = os.path.join(frames_dir, frame_name)
-            frame_dst_rel = os.path.join("visuals", f"crack_{track_int:06d}", frame_name)
-            frame_dst_abs = os.path.join(output_dir, frame_dst_rel)
-            frame_copied = _safe_copy(frame_src, frame_dst_abs)
-        else:
-            frame_dst_rel = None
-            frame_copied = None
-
-        overlay_paths: Dict[str, Optional[str]] = {}
-        if isinstance(overlays, dict):
-            for key, rel_path in overlays.items():
-                if not rel_path:
-                    overlay_paths[key] = None
-                    continue
-                overlay_src = rel_path
-                if not os.path.isabs(overlay_src):
-                    overlay_src = os.path.normpath(overlay_src)
-                overlay_name = os.path.basename(overlay_src)
-                overlay_dst_rel = os.path.join("visuals", f"crack_{track_int:06d}", overlay_name)
-                overlay_dst_abs = os.path.join(output_dir, overlay_dst_rel)
-                copied = _safe_copy(overlay_src, overlay_dst_abs)
-                overlay_paths[key] = overlay_dst_rel if copied else None
-
-        for poly_index, poly in enumerate(polygons):
-            if not isinstance(poly, dict):
+        for idx, fname in enumerate(measurement_files, 1):
+            path_in = os.path.join(phase9_dir, fname)
+            try:
+                measurement = load_json(path_in)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("[Phase10] Failed to load %s: %s", fname, exc)
                 continue
 
-            klass = poly.get("type") or "unknown"
-            klass_str = str(klass)
-            class_counter[klass_str] += 1
+            track_summary = _summarize_track_measurement(measurement, frames_dir, visuals_dir)
+            if track_summary is None:
+                continue
 
-            widths_mm = _collect_strip_widths(poly)
-            width_stats = _compute_width_stats(widths_mm)
+            track_summaries.append(track_summary)
+            summary["tracks_processed"] = summary.get("tracks_processed", 0) + 1
+            summary["total_width_measurements"] = summary.get("total_width_measurements", 0) + track_summary.get("strip_count", 0)
 
-            length_mm = _axis_length_mm(poly) if klass_str in ("longitudinal", "transverse") else None
-            dims: Dict[str, Dict[str, Optional[float]]] = {}
-            if length_mm is not None:
-                dims["length"] = {"mm": _round(length_mm), "inch": _round(_mm_to_in(length_mm))}
-            if width_stats is not None:
-                median_mm = width_stats["mm"].get("median")
-                dims["width"] = {
-                    "mm": _round(median_mm) if median_mm is not None else None,
-                    "inch": _round(_mm_to_in(median_mm)) if median_mm is not None else None,
-                }
+            widths_mm = track_summary.get("widths_mm", []) or []
+            aggregate_widths_mm.extend(widths_mm)
 
-            bbox_metrics = _bounding_box_metrics(poly) if klass_str == "alligator" else None
-            poly_area_metrics = _polygon_area_metrics(poly) if klass_str == "alligator" else None
+            data_out_name = fname.replace("_measurements.json", "_report.json")
+            save_json(track_summary, os.path.join(data_dir, data_out_name))
 
-            record_id = f"crack_{track_int:06d}_poly_{poly_index:02d}"
-            record = {
-                "record_id": record_id,
-                "track_id": track_int,
-                "frame_ids": [int(frame_id)] if isinstance(frame_id, (int, float)) else [],
-                "class": klass_str,
-                "dimensions": dims,
-                "strip_width_stats": width_stats,
-                "areas": {
-                    "bounding_box": bbox_metrics,
-                    "polygon": poly_area_metrics,
-                }
-                if klass_str == "alligator"
-                else None,
-                "visuals": {
-                    "frame": frame_dst_rel if frame_copied else None,
-                    "overlays": overlay_paths,
-                },
-                "source": {
-                    "phase9_json": os.path.normpath(json_path),
-                    "polygon_index": poly_index,
-                },
-            }
+            if idx % 10 == 0:
+                tracker.record()
 
-            # Remove None areas for non-alligator classes
-            if klass_str != "alligator":
-                record.pop("areas", None)
+        # Aggregate summary
+        if aggregate_widths_mm:
+            summary["width_statistics"] = _compute_width_stats(aggregate_widths_mm)
+        else:
+            summary["width_statistics"] = None
 
-            # Compute width stats in inches already handled inside _compute_width_stats
-            data_path = os.path.join(data_dir, f"{record_id}.json")
-            with open(data_path, "w", encoding="utf-8") as f:
-                json.dump(record, f, indent=2)
-
-            record_rel = os.path.relpath(data_path, output_dir)
-            record_with_path = dict(record)
-            record_with_path["data_path"] = record_rel
-            records.append(record_with_path)
-
-    summary = {
-        "total_polygons": len(records),
-        "unique_tracks": len([tid for tid in track_ids_seen if tid >= 0]),
-        "class_counts": dict(class_counter),
-        "data_dir": os.path.relpath(data_dir, output_dir),
-        "visuals_dir": os.path.relpath(visuals_dir, output_dir),
-        "records": [
-            {
-                "record_id": rec["record_id"],
-                "class": rec["class"],
-                "track_id": rec["track_id"],
-                "data_path": rec["data_path"],
-                "frame_ids": rec.get("frame_ids", []),
-            }
-            for rec in records
-        ],
-    }
-
-    summary_path = os.path.join(output_dir, "summary.json")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
-    return {
-        "summary_path": summary_path,
-        "total_records": len(records),
-        "class_counts": dict(class_counter),
-    }
-
+        summary["tracks"] = track_summaries
+        save_json(summary, os.path.join(output_dir, "summary.json"))
+        tracker.record()
+        return summary | {"status": "completed"}
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Generate Phase 10 crack report artifacts")

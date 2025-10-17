@@ -13,12 +13,41 @@ Outputs (per track):
 - phase8_crack_classification/crack_{track_id}_best_classification.json
 - phase8_crack_classification/crack_{track_id}_best_classification.png
 """
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Tuple, Optional
 import os
 import math
 import random
 
+from resource_monitor import PhaseResourceTracker
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+
 import cv2
+
+def _process_single_track(
+    filename: str,
+    phase6_5_dir: str,
+    frames_dir: str,
+    output_dir: str,
+    save_debug: bool,
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    try:
+        track_id_str = filename.split('_')[1]
+        track_id = int(track_id_str)
+    except Exception as exc:
+        logger.error("[Phase8] Failed to parse track id from %s: %s", filename, exc)
+        return None
+
+    path_in = os.path.join(phase6_5_dir, filename)
+    try:
+        track_data = load_json(path_in)
+    except Exception as exc:
+        logger.error("[Phase8] Failed to load %s: %s", filename, exc)
+        return None
+
+    result = classify_single_track(track_data, frames_dir, output_dir, save_debug)
+    return (track_id, result) if result is not None else None
+
 import numpy as np
 
 import logging
@@ -94,6 +123,7 @@ from config import (
     FONT_SCALE_BASE,
 )
 from schemas import load_json, save_json
+from utils import should_save_debug_outputs
 
 
 def _polygon_to_ndarray(poly: List[List[int]]) -> np.ndarray:
@@ -1297,383 +1327,453 @@ def _classify_polygon(
     }
 
 
+
+
+def _process_track_classification(
+    json_path: str,
+    frames_dir: str,
+    output_dir: str,
+    save_debug: bool,
+) -> Optional[Dict[str, Any]]:
+    try:
+        data = load_json(json_path)
+    except Exception:
+        return None
+
+    track_id = int(data.get("track_id", -1))
+    frame_id = int(data.get("frame_id", -1))
+    entries = data.get("polygons_final_arbitrated", [])
+    if track_id < 0 or frame_id < 0 or not entries:
+        return None
+
+    frame_path = os.path.join(frames_dir, f"frame_{frame_id:06d}.png")
+    img = cv2.imread(frame_path)
+    if img is None:
+        return None
+    H, W = img.shape[:2]
+
+    overlay = img.copy()
+    overlay_debug = overlay.copy()
+    thickness = max(2, int(POLYGON_THICKNESS_FRAC * min(H, W)))
+    font_scale = float(max(0.3, FONT_SCALE_BASE * (min(H, W) / 600.0)))
+
+    results: List[Dict[str, Any]] = []
+    all_child_overlays: List[str] = []
+    totals_local: Dict[str, int] = {"longitudinal": 0, "transverse": 0, "alligator": 0}
+
+    for src_idx, entry in enumerate(entries):
+        if str(entry.get("class", "")).lower() != "crack":
+            continue
+        poly = entry.get("polygon") or []
+        if not poly:
+            continue
+        pts = _polygon_to_ndarray(poly)
+
+        ctype0, metrics0 = _classify_polygon(pts, (H, W))
+
+        use_children = False
+        child_set: List[Dict[str, Any]] = []
+
+        if CRACK_SPLIT_ENABLE:
+            children = _attempt_split_polygon(pts, (H, W))
+            if len(children) == 2:
+                ctype1, metrics1 = _classify_polygon(children[0], (H, W))
+                ctype2, metrics2 = _classify_polygon(children[1], (H, W))
+                if ctype1 != ctype2:
+                    if CRACK_SPLIT_SUBTRACT_LINEAR and ((ctype1 in ("transverse", "longitudinal")) ^ (ctype2 in ("transverse", "longitudinal"))):
+                        if ctype1 in ("transverse", "longitudinal"):
+                            poly_L, ctype_L, metrics_L = children[0], ctype1, metrics1
+                            poly_O, ctype_O, metrics_O = children[1], ctype2, metrics2
+                        else:
+                            poly_L, ctype_L, metrics_L = children[1], ctype2, metrics2
+                            poly_O, ctype_O, metrics_O = children[0], ctype1, metrics1
+                        mask_L = _build_poly_mask(poly_L, (H, W))
+                        mask_O = _build_poly_mask(poly_O, (H, W))
+                        mask_O_clean = cv2.bitwise_and(mask_O, cv2.bitwise_not(mask_L))
+                        if CRACK_SPLIT_MORPH_JOIN and CRACK_SPLIT_JOIN_KERNEL_PX > 0:
+                            kernel_size = max(1, int(CRACK_SPLIT_JOIN_KERNEL_PX))
+                            if kernel_size % 2 == 0:
+                                kernel_size += 1
+                            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+                            mask_O_clean = cv2.morphologyEx(mask_O_clean, cv2.MORPH_CLOSE, kernel)
+                        contours, _ = cv2.findContours(mask_O_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                        poly_O_join = None
+                        best_area = 0.0
+                        if len(contours) == 1:
+                            best = contours[0]
+                            best_area = float(cv2.contourArea(best))
+                            if best_area > 0.0:
+                                poly_O_join = best.reshape(-1, 2).astype(np.float64)
+                        elif len(contours) > 1:
+                            if CRACK_SPLIT_BRIDGE_JOIN and CRACK_SPLIT_MAX_BRIDGES > 0:
+                                bridges = 0
+                                while bridges < CRACK_SPLIT_MAX_BRIDGES:
+                                    contours, _ = cv2.findContours(mask_O_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                                    if len(contours) <= 1:
+                                        break
+                                    samples: List[np.ndarray] = []
+                                    for cnt in contours:
+                                        pts_c = cnt.reshape(-1, 2)
+                                        step = max(1, int(CRACK_SPLIT_BRIDGE_SAMPLE_STEP))
+                                        samples.append(pts_c[::step])
+                                    min_d2 = float("inf")
+                                    pa = None
+                                    pb = None
+                                    for i in range(len(samples)):
+                                        Ai = samples[i]
+                                        for j in range(i + 1, len(samples)):
+                                            Bj = samples[j]
+                                            for k in range(Ai.shape[0]):
+                                                a = Ai[k]
+                                                d2s = np.sum((Bj - a) ** 2, axis=1)
+                                                idx = int(np.argmin(d2s)) if d2s.size else 0
+                                                d2 = float(d2s[idx]) if d2s.size else float("inf")
+                                                if d2 < min_d2:
+                                                    min_d2 = d2
+                                                    pa = a
+                                                    pb = Bj[idx] if Bj.size else None
+                                    if pa is None or pb is None or not np.isfinite(min_d2):
+                                        break
+                                    cv2.line(
+                                        mask_O_clean,
+                                        (int(pa[0]), int(pa[1])),
+                                        (int(pb[0]), int(pb[1])),
+                                        255,
+                                        thickness=max(1, int(CRACK_SPLIT_BRIDGE_WIDTH_PX)),
+                                    )
+                                    bridges += 1
+                                contours, _ = cv2.findContours(mask_O_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                            best = None
+                            best_area = 0.0
+                            for cnt in contours:
+                                area = float(cv2.contourArea(cnt))
+                                if area > best_area:
+                                    best = cnt
+                                    best_area = area
+                            if best is not None and best_area > 0.0:
+                                poly_O_join = best.reshape(-1, 2).astype(np.float64)
+                        child_set = []
+                        child_set.append({
+                            'pts': poly_L,
+                            'ctype': ctype_L,
+                            'metrics': metrics_L,
+                            'child_index': 1,
+                            'role': 'linear',
+                            'split_group_id': src_idx,
+                        })
+                        if poly_O_join is not None and best_area >= CRACK_CLS_MIN_POLY_AREA:
+                            ctype_O2, metrics_O2 = _classify_polygon(poly_O_join, (H, W))
+                            child_set.append({
+                                'pts': poly_O_join,
+                                'ctype': ctype_O2,
+                                'metrics': metrics_O2,
+                                'child_index': 2,
+                                'role': 'leftover',
+                                'split_group_id': src_idx,
+                            })
+                            use_children = True
+                        else:
+                            use_children = False
+                    else:
+                        use_children = True
+                        child_set = [
+                            {
+                                'pts': children[0],
+                                'ctype': ctype1,
+                                'metrics': metrics1,
+                                'child_index': 1,
+                                'role': 'split_part',
+                                'split_group_id': src_idx,
+                            },
+                            {
+                                'pts': children[1],
+                                'ctype': ctype2,
+                                'metrics': metrics2,
+                                'child_index': 2,
+                                'role': 'split_part',
+                                'split_group_id': src_idx,
+                            },
+                        ]
+        if not child_set:
+            child_set = [{
+                'pts': pts,
+                'ctype': ctype0,
+                'metrics': metrics0,
+                'child_index': None,
+                'role': 'original',
+                'split_group_id': None,
+            }]
+
+        for idx_child, child in enumerate(child_set):
+            pts_sub = np.asarray(child['pts'], dtype=np.float64)
+            ctype = child['ctype']
+            metrics = child['metrics']
+
+            cx, cy = _centroid(pts_sub)
+            color = (0, 200, 0) if ctype == "longitudinal" else (0, 140, 255) if ctype == "transverse" else (0, 0, 255)
+            side = "left" if (cx < W * 0.5) else "right"
+            tx = int(min(max(cx + 5, 5), W - 5))
+            ty = int(min(max(cy, 5), H - 5))
+
+            cv2.polylines(overlay, [pts_sub.reshape(-1, 1, 2).astype(np.int32)], True, color, thickness, cv2.LINE_AA)
+
+            child_overlay_path = None
+            if use_children and CRACK_SPLIT_SAVE_CHILD_OVERLAYS and save_debug:
+                child_img = overlay.copy()
+                cv2.polylines(child_img, [pts_sub.reshape(-1, 1, 2).astype(np.int32)], True, color, max(1, thickness), cv2.LINE_AA)
+                label = f"{ctype} #{idx_child+1}"
+                cv2.putText(child_img, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness // 2), cv2.LINE_AA)
+                child_overlay_path = os.path.join(
+                    output_dir,
+                    f"crack_{track_id:06d}_best_classification_child_{idx_child+1}.png",
+                )
+                cv2.imwrite(child_overlay_path, child_img)
+                all_child_overlays.append(child_overlay_path)
+
+            width_summary = None
+            width_strips = None
+            if ctype in ("longitudinal", "transverse"):
+                try:
+                    width_summary, width_strips = _measure_strips_and_draw(
+                        img,
+                        pts_sub,
+                        metrics,
+                        overlay_debug,
+                        color_strip=CRACK_STRIP_DEBUG_COLOR,
+                        color_width=CRACK_STRIP_WIDTH_COLOR,
+                    )
+                    if not width_summary:
+                        width_summary = None
+                    if not width_strips:
+                        width_strips = None
+                except Exception:
+                    width_summary = None
+                    width_strips = None
+            elif ctype == "alligator" and ALLIGATOR_STRIP_ENABLE:
+                try:
+                    width_summary, width_strips = _measure_alligator_outline_strips_and_draw(
+                        img,
+                        pts_sub,
+                        overlay_debug,
+                        CRACK_STRIP_WIDTH_COLOR,
+                    )
+                    if not width_summary:
+                        width_summary = None
+                    if not width_strips:
+                        width_strips = None
+                except Exception:
+                    width_summary = None
+                    width_strips = None
+
+            if CRACK_CLS_VERBOSE_OVERLAY:
+                if CRACK_CLS_DRAW_RIBBON and ("ribbon_box" in metrics):
+                    ribbon_pts = np.int32(np.asarray(metrics["ribbon_box"]))
+                    layer = overlay_debug.copy()
+                    cv2.fillPoly(layer, [ribbon_pts], CRACK_CLS_RIBBON_COLOR)
+                    overlay_debug = cv2.addWeighted(layer, CRACK_CLS_OVERLAY_ALPHA, overlay_debug, 1.0 - CRACK_CLS_OVERLAY_ALPHA, 0)
+                    cv2.polylines(overlay_debug, [ribbon_pts], isClosed=True, color=CRACK_CLS_RIBBON_COLOR, thickness=max(1, thickness // 2))
+
+                if CRACK_CLS_DRAW_AXIS and ("dir_v" in metrics):
+                    dv = np.asarray(metrics["dir_v"], dtype=np.float64)
+                    dv = dv / (np.linalg.norm(dv) + 1e-9)
+                    half = max(H, W)
+                    p1 = (int(cx - dv[0] * half), int(cy - dv[1] * half))
+                    p2 = (int(cx + dv[0] * half), int(cy + dv[1] * half))
+                    cv2.line(overlay_debug, p1, p2, CRACK_CLS_AXIS_COLOR, max(1, thickness // 2), cv2.LINE_AA)
+
+                if CRACK_CLS_DRAW_METRICS:
+                    lines = [
+                        f"{ctype} ({metrics['angle_deg']:.0f}°)",
+                        f"cov={metrics['line_coverage']:.2f}  resid={metrics.get('residual_ratio',0.0):.2f}",
+                        f"lambda={metrics['elongation_ratio']:.1f}  L={metrics.get('line_length_px',0.0):.0f}px",
+                    ]
+                    y0 = int(min(H - 5, cy + 5))
+                    for i, line in enumerate(lines):
+                        y = y0 + i * int(16 * font_scale + 8)
+                        cv2.putText(overlay_debug, line, (tx, y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness // 2), cv2.LINE_AA)
+
+            result_entry: Dict[str, Any] = {
+                "polygon": pts_sub.astype(float).round(2).tolist(),
+                "type": ctype,
+                "angle_deg": round(float(metrics["angle_deg"]), 2),
+                "elongation_ratio": round(float(metrics["elongation_ratio"]), 3),
+                "line_coverage": round(float(metrics["line_coverage"]), 3),
+                "residual_ratio": round(float(metrics.get("residual_ratio", 0.0)), 3),
+                "residual_rmse_px": round(float(metrics.get("residual_rmse_px", 0.0)), 2),
+                "line_length_px": round(float(metrics.get("line_length_px", 0.0)), 2),
+                "centroid": [round(float(cx), 2), round(float(cy), 2)],
+                "side": side,
+                "source_index": src_idx,
+                "origin": child.get('role') if use_children else 'original',
+            }
+            if ctype in ("longitudinal", "transverse"):
+                if metrics.get("axis_segment_xy") is not None:
+                    result_entry["axis_segment_xy"] = metrics.get("axis_segment_xy")
+                if metrics.get("axis_length_px") is not None:
+                    result_entry["axis_length_px"] = metrics.get("axis_length_px")
+            if child.get('split_group_id') is not None:
+                result_entry["split_group_id"] = int(child.get('split_group_id'))
+            if child.get('child_index') is not None:
+                result_entry["split_child_index"] = int(child.get('child_index'))
+            if child_overlay_path is not None:
+                result_entry["overlay_path"] = child_overlay_path
+            if width_summary is not None:
+                result_entry["width_summary"] = width_summary
+            if width_strips is not None:
+                result_entry["strip_profiles"] = width_strips
+
+            results.append(result_entry)
+            totals_local[ctype] = totals_local.get(ctype, 0) + 1
+
+    summary = {
+        "longitudinal": int(sum(1 for r in results if r["type"] == "longitudinal")),
+        "transverse": int(sum(1 for r in results if r["type"] == "transverse")),
+        "alligator": int(sum(1 for r in results if r["type"] == "alligator")),
+    }
+
+    totals_local.setdefault("longitudinal", 0)
+    totals_local.setdefault("transverse", 0)
+    totals_local.setdefault("alligator", 0)
+
+    out_json_path = os.path.join(output_dir, f"crack_{track_id:06d}_best_classification.json")
+
+    if not results:
+        out_json = {
+            "track_id": track_id,
+            "frame_id": frame_id,
+            "polygons": [],
+            "summary": summary,
+        }
+        save_json(out_json, out_json_path)
+        return {
+            "track_id": track_id,
+            "processed": True,
+            "overlay_written": False,
+            "totals": totals_local,
+            "summary": summary,
+        }
+
+    out_img_path = os.path.join(output_dir, f"crack_{track_id:06d}_best_classification.png")
+    cv2.imwrite(out_img_path, overlay)
+    out_debug_path = None
+    if CRACK_CLS_VERBOSE_OVERLAY and save_debug:
+        out_debug_path = os.path.join(output_dir, f"crack_{track_id:06d}_best_classification_debug.png")
+        cv2.imwrite(out_debug_path, overlay_debug)
+
+    out_json = {
+        "track_id": track_id,
+        "frame_id": frame_id,
+        "polygons": results,
+        "summary": summary,
+        "overlay_path": out_img_path,
+        "overlay_debug_path": out_debug_path,
+    }
+    if all_child_overlays:
+        out_json["child_overlays"] = all_child_overlays
+    save_json(out_json, out_json_path)
+
+    return {
+        "track_id": track_id,
+        "processed": True,
+        "overlay_written": True,
+        "totals": totals_local,
+        "summary": summary,
+    }
+
+
 def classify_cracks_phase8(
     phase6_5_dir: str = "phase6_arbitrated_frames",
     frames_dir: str = "video_frames",
     output_dir: str = "phase8_crack_classification",
+    num_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
-    os.makedirs(output_dir, exist_ok=True)
+    with PhaseResourceTracker("phase8", logger) as tracker:
+        os.makedirs(output_dir, exist_ok=True)
 
-    written = 0
-    totals = {"longitudinal": 0, "transverse": 0, "alligator": 0}
-    processed_tracks = 0
+        if not os.path.exists(phase6_5_dir):
+            return {"status": "no_input", "reason": f"missing_dir:{phase6_5_dir}"}
 
-    if not os.path.exists(phase6_5_dir):
-        return {"status": "no_input", "reason": f"missing_dir:{phase6_5_dir}"}
+        track_files = sorted([
+            f for f in os.listdir(phase6_5_dir)
+            if f.startswith("crack_") and f.endswith("_best_arbitrated.json")
+        ])
 
-    for name in os.listdir(phase6_5_dir):
-        if not (name.startswith("crack_") and name.endswith("_best_arbitrated.json")):
-            continue
-        json_path = os.path.join(phase6_5_dir, name)
-        try:
-            data = load_json(json_path)
-        except Exception:
-            continue
+        if not track_files:
+            return {"status": "no_input", "reason": "no_arbitrated_json"}
 
-        track_id = int(data.get("track_id", -1))
-        frame_id = int(data.get("frame_id", -1))
-        entries = data.get("polygons_final_arbitrated", [])
-        if frame_id < 0 or not entries:
-            continue
+        results: Dict[int, Dict[str, Any]] = {}
+        save_debug = should_save_debug_outputs()
 
-        frame_path = os.path.join(frames_dir, f"frame_{frame_id:06d}.png")
-        img = cv2.imread(frame_path)
-        if img is None:
-            continue
-        H, W = img.shape[:2]
+        if num_workers is None:
+            cpu_count = os.cpu_count() or 1
+            throttled = max(1, cpu_count - 2)
+            max_workers = min(len(track_files), throttled)
+            logger.info(
+                "[Phase8] Using %d workers (cpu_count=%d, throttle=1/3)",
+                max_workers,
+                cpu_count,
+            )
+        else:
+            max_workers = max(1, num_workers)
 
-        overlay = img.copy()
-        overlay_debug = overlay.copy()
-        thickness = max(2, int(POLYGON_THICKNESS_FRAC * min(H, W)))
-        font_scale = float(max(0.3, FONT_SCALE_BASE * (min(H, W) / 600.0)))
+        if max_workers <= 1:
+            for idx, fname in enumerate(track_files, 1):
+                result = _process_single_track(fname, phase6_5_dir, frames_dir, output_dir, save_debug)
+                if result is not None:
+                    track_id, data = result
+                    results[track_id] = data
+                if idx % 10 == 0:
+                    tracker.record()
+        else:
+            pending = {fname: fname for fname in track_files}
+            fallback_due_to_pool = False
 
-        results: List[Dict[str, Any]] = []
-        all_child_overlays: List[str] = []
-        for src_idx, e in enumerate(entries):
-            if str(e.get("class", "")).lower() != "crack":
-                continue
-            poly = e.get("polygon") or []
-            if not poly:
-                continue
-            pts = _polygon_to_ndarray(poly)
+            try:
+                with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                    futures = {
+                        executor.submit(_process_single_track, fname, phase6_5_dir, frames_dir, output_dir, save_debug): fname
+                        for fname in track_files
+                    }
+                    for processed_idx, future in enumerate(as_completed(futures), 1):
+                        fname = futures[future]
+                        try:
+                            result = future.result()
+                            if result is not None:
+                                track_id, data = result
+                                results[track_id] = data
+                            pending.pop(fname, None)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.error("[Phase8] Worker failed for %s: %s", fname, exc)
+                            pending.pop(fname, None)
+                            try:
+                                result = _process_single_track(fname, phase6_5_dir, frames_dir, output_dir, save_debug)
+                                if result is not None:
+                                    track_id, data = result
+                                    results[track_id] = data
+                            except Exception as inline_exc:  # noqa: BLE001
+                                logger.error("[Phase8] Inline retry failed for %s: %s", fname, inline_exc)
+                        if processed_idx % 10 == 0:
+                            tracker.record()
+            except BrokenProcessPool as exc:
+                logger.warning("[Phase8] Process pool unusable: %s", exc)
+                fallback_due_to_pool = True
 
-            # Classify original polygon first
-            ctype0, metrics0 = _classify_polygon(pts, (H, W))
-
-            use_children = False
-            # Each child item: { 'pts': np.ndarray, 'ctype': str, 'metrics': dict, 'child_index': int, 'role': str }
-            child_set: List[Dict[str, Any]] = []
-
-            if CRACK_SPLIT_ENABLE:
-                children = _attempt_split_polygon(pts, (H, W))
-                if len(children) == 2:
-                    ctype1, m1 = _classify_polygon(children[0], (H, W))
-                    ctype2, m2 = _classify_polygon(children[1], (H, W))
-                    if ctype1 != ctype2:
-                        # Optionally subtract linear child from the other, then reclassify the leftover and join fragments
-                        if CRACK_SPLIT_SUBTRACT_LINEAR and ((ctype1 in ("transverse", "longitudinal")) ^ (ctype2 in ("transverse", "longitudinal"))):
-                            # Identify linear and other
-                            if ctype1 in ("transverse", "longitudinal"):
-                                poly_L, ctype_L, mL = children[0], ctype1, m1
-                                poly_O, ctype_O, mO = children[1], ctype2, m2
-                            else:
-                                poly_L, ctype_L, mL = children[1], ctype2, m2
-                                poly_O, ctype_O, mO = children[0], ctype1, m1
-                            # Build masks
-                            M_L = _build_poly_mask(poly_L, (H, W))
-                            M_O = _build_poly_mask(poly_O, (H, W))
-                            # Subtract
-                            M_O_clean = cv2.bitwise_and(M_O, cv2.bitwise_not(M_L))
-                            # Optional morphological close to join fragments
-                            if CRACK_SPLIT_MORPH_JOIN and CRACK_SPLIT_JOIN_KERNEL_PX > 0:
-                                k = max(1, int(CRACK_SPLIT_JOIN_KERNEL_PX))
-                                if k % 2 == 0:
-                                    k += 1
-                                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-                                M_O_clean = cv2.morphologyEx(M_O_clean, cv2.MORPH_CLOSE, kernel)
-                            # Extract largest contour as the joined leftover
-                            contours, _ = cv2.findContours(M_O_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-                            poly_O_join = None
-                            best_area = 0.0
-                            if len(contours) == 1:
-                                best = contours[0]
-                                best_area = float(cv2.contourArea(best))
-                                if best_area > 0:
-                                    poly_O_join = best.reshape(-1, 2).astype(np.float64)
-                            elif len(contours) > 1:
-                                # Join by thin bridges between nearest points to keep polygon tight
-                                if CRACK_SPLIT_BRIDGE_JOIN and CRACK_SPLIT_MAX_BRIDGES > 0:
-                                    bridges = 0
-                                    while bridges < CRACK_SPLIT_MAX_BRIDGES:
-                                        contours, _ = cv2.findContours(M_O_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-                                        if len(contours) <= 1:
-                                            break
-                                        # Sample points along each contour
-                                        samples = []
-                                        for cnt in contours:
-                                            pts_c = cnt.reshape(-1, 2)
-                                            step = max(1, int(CRACK_SPLIT_BRIDGE_SAMPLE_STEP))
-                                            samples.append(pts_c[::step])
-                                        # Find closest pair across different components
-                                        min_d2 = float('inf')
-                                        pa = None
-                                        pb = None
-                                        for i in range(len(samples)):
-                                            Ai = samples[i]
-                                            for j in range(i + 1, len(samples)):
-                                                Bj = samples[j]
-                                                for k in range(Ai.shape[0]):
-                                                    a = Ai[k]
-                                                    d2s = np.sum((Bj - a) ** 2, axis=1)
-                                                    idx = int(np.argmin(d2s)) if d2s.size else 0
-                                                    d2 = float(d2s[idx]) if d2s.size else float('inf')
-                                                    if d2 < min_d2:
-                                                        min_d2 = d2
-                                                        pa = a
-                                                        pb = Bj[idx] if Bj.size else None
-                                        if pa is None or pb is None or not np.isfinite(min_d2):
-                                            break
-                                        # Draw a thin bridge line
-                                        cv2.line(
-                                            M_O_clean,
-                                            (int(pa[0]), int(pa[1])),
-                                            (int(pb[0]), int(pb[1])),
-                                            255,
-                                            thickness=max(1, int(CRACK_SPLIT_BRIDGE_WIDTH_PX)),
-                                        )
-                                        bridges += 1
-                                    # After bridging, extract the unified contour if connected
-                                    contours, _ = cv2.findContours(M_O_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-                                # Keep largest connected area after bridges (should be one component)
-                                best = None
-                                best_area = 0.0
-                                for cnt in contours:
-                                    a = float(cv2.contourArea(cnt))
-                                    if a > best_area:
-                                        best = cnt
-                                        best_area = a
-                                if best is not None and best_area > 0.0:
-                                    poly_O_join = best.reshape(-1, 2).astype(np.float64)
-                            child_set = []
-                            # Always keep the linear child (index=1, role='linear')
-                            child_set.append({
-                                'pts': poly_L,
-                                'ctype': ctype_L,
-                                'metrics': mL,
-                                'child_index': 1,
-                                'role': 'linear',
-                                'split_group_id': src_idx,
-                            })
-                            # Only keep leftover if non-empty and above area threshold
-                            if poly_O_join is not None and best_area >= CRACK_CLS_MIN_POLY_AREA:
-                                ctype_O2, mO2 = _classify_polygon(poly_O_join, (H, W))
-                                child_set.append({
-                                    'pts': poly_O_join,
-                                    'ctype': ctype_O2,
-                                    'metrics': mO2,
-                                    'child_index': 2,
-                                    'role': 'leftover',
-                                    'split_group_id': src_idx,
-                                })
-                                use_children = True
-                            else:
-                                # Fallback to original polygon if leftover vanished
-                                use_children = False
-                        else:
-                            use_children = True
-                            child_set = [
-                                {
-                                    'pts': children[0],
-                                    'ctype': ctype1,
-                                    'metrics': m1,
-                                    'child_index': 1,
-                                    'role': 'child1',
-                                    'split_group_id': src_idx,
-                                },
-                                {
-                                    'pts': children[1],
-                                    'ctype': ctype2,
-                                    'metrics': m2,
-                                    'child_index': 2,
-                                    'role': 'child2',
-                                    'split_group_id': src_idx,
-                                },
-                            ]
-
-            if use_children:
-                to_render = child_set
-            else:
-                to_render = [{
-                    'pts': pts,
-                    'ctype': ctype0,
-                    'metrics': metrics0,
-                    'child_index': None,
-                    'role': 'original',
-                    'split_group_id': None,
-                }]
-
-            for idx_child, child in enumerate(to_render):
-                pts_sub = child['pts']
-                ctype = child['ctype']
-                metrics = child['metrics']
-                cx, cy = _centroid(pts_sub)
-                side = "left" if cx < (W * 0.5) else "right"
-
-                # Draw overlay
-                if ctype == "longitudinal":
-                    color = (255, 0, 0)
-                elif ctype == "transverse":
-                    color = (0, 165, 255)
-                else:
-                    color = (255, 0, 255)
-
-                cnt = pts_sub.reshape((-1, 1, 2)).astype(np.int32)
-                # Draw polygon on main overlay
-                cv2.polylines(overlay, [cnt], isClosed=True, color=color, thickness=thickness)
-                # Also draw original polygon on debug overlay for context
-                cv2.polylines(overlay_debug, [cnt], isClosed=True, color=color, thickness=max(1, thickness // 2))
-                label = f"{ctype} ({metrics['angle_deg']:.0f}°)"
-                tx, ty = int(cx), int(max(0, min(H - 5, cy - 5)))
-                cv2.putText(overlay, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness // 2), cv2.LINE_AA)
-
-                # Save per-child overlay if a split was accepted
-                child_overlay_path = None
-                if use_children and CRACK_SPLIT_SAVE_CHILD_OVERLAYS:
-                    child_img = img.copy()
-                    cv2.polylines(child_img, [cnt], isClosed=True, color=color, thickness=thickness)
-                    cv2.putText(child_img, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness // 2), cv2.LINE_AA)
-                    child_overlay_path = os.path.join(
-                        output_dir,
-                        f"crack_{track_id:06d}_best_classification_child_{idx_child+1}.png",
-                    )
-                    cv2.imwrite(child_overlay_path, child_img)
-                    all_child_overlays.append(child_overlay_path)
-
-                # Width profiling for linear cracks (strips perpendicular to axis)
-                width_summary = None
-                width_strips = None
-                if ctype in ("longitudinal", "transverse"):
+            if fallback_due_to_pool and pending:
+                logger.warning("[Phase8] Falling back to inline processing for %d tracks", len(pending))
+                for idx, fname in enumerate(list(pending.keys()), 1):
                     try:
-                        ws, slist = _measure_strips_and_draw(
-                            img, pts_sub, metrics, overlay_debug,
-                            color_strip=CRACK_STRIP_DEBUG_COLOR,
-                            color_width=CRACK_STRIP_WIDTH_COLOR,
-                        )
-                        width_summary = ws if ws else None
-                        width_strips = slist if slist else None
-                    except Exception:
-                        width_summary = None
-                        width_strips = None
-                elif ctype == "alligator" and ALLIGATOR_STRIP_ENABLE:
-                    try:
-                        # Use outline-normal bridges across the polygon
-                        ws, slist = _measure_alligator_outline_strips_and_draw(
-                            img, pts_sub, overlay_debug, CRACK_STRIP_WIDTH_COLOR
-                        )
-                        width_summary = ws if ws else None
-                        width_strips = slist if slist else None
-                    except Exception:
-                        width_summary = None
-                        width_strips = None
+                        result = _process_single_track(fname, phase6_5_dir, frames_dir, output_dir, save_debug)
+                        if result is not None:
+                            track_id, data = result
+                            results[track_id] = data
+                    except Exception as inline_exc:  # noqa: BLE001
+                        logger.error("[Phase8] Inline fallback failed for %s: %s", fname, inline_exc)
+                    if idx % 10 == 0:
+                        tracker.record()
 
-                # Debug overlay: ribbon, axis, and metrics
-                if CRACK_CLS_VERBOSE_OVERLAY:
-                    # Ribbon fill (semi-transparent)
-                    if CRACK_CLS_DRAW_RIBBON and ("ribbon_box" in metrics):
-                        ribbon_pts = np.int32(np.asarray(metrics["ribbon_box"]))
-                        layer = overlay_debug.copy()
-                        cv2.fillPoly(layer, [ribbon_pts], CRACK_CLS_RIBBON_COLOR)
-                        overlay_debug = cv2.addWeighted(layer, CRACK_CLS_OVERLAY_ALPHA, overlay_debug, 1.0 - CRACK_CLS_OVERLAY_ALPHA, 0)
-                        cv2.polylines(overlay_debug, [ribbon_pts], isClosed=True, color=CRACK_CLS_RIBBON_COLOR, thickness=max(1, thickness // 2))
-
-                    # Principal axis line
-                    if CRACK_CLS_DRAW_AXIS and ("dir_v" in metrics):
-                        dv = np.asarray(metrics["dir_v"], dtype=np.float64)
-                        dv = dv / (np.linalg.norm(dv) + 1e-9)
-                        half = max(H, W)
-                        p1 = (int(cx - dv[0] * half), int(cy - dv[1] * half))
-                        p2 = (int(cx + dv[0] * half), int(cy + dv[1] * half))
-                        cv2.line(overlay_debug, p1, p2, CRACK_CLS_AXIS_COLOR, max(1, thickness // 2), cv2.LINE_AA)
-
-                    # Metrics text
-                    if CRACK_CLS_DRAW_METRICS:
-                        met_lines = [
-                            f"{ctype} ({metrics['angle_deg']:.0f}°)",
-                            f"cov={metrics['line_coverage']:.2f}  resid={metrics.get('residual_ratio',0.0):.2f}",
-                            f"lambda={metrics['elongation_ratio']:.1f}  L={metrics.get('line_length_px',0.0):.0f}px",
-                        ]
-                        y0 = int(min(H - 5, cy + 5))
-                        for i, line in enumerate(met_lines):
-                            y = y0 + i * int(16 * font_scale + 8)
-                            cv2.putText(overlay_debug, line, (tx, y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, max(1, thickness // 2), cv2.LINE_AA)
-
-                result_entry = {
-                    "polygon": pts_sub.astype(float).round(2).tolist(),
-                    "type": ctype,
-                    "angle_deg": round(float(metrics["angle_deg"]), 2),
-                    "elongation_ratio": round(float(metrics["elongation_ratio"]), 3),
-                    "line_coverage": round(float(metrics["line_coverage"]), 3),
-                    "residual_ratio": round(float(metrics.get("residual_ratio", 0.0)), 3),
-                    "residual_rmse_px": round(float(metrics.get("residual_rmse_px", 0.0)), 2),
-                    "line_length_px": round(float(metrics.get("line_length_px", 0.0)), 2),
-                    "centroid": [round(float(cx), 2), round(float(cy), 2)],
-                    "side": side,
-                    "source_index": src_idx,
-                    "origin": child.get('role') if use_children else 'original',
-                }
-                # Include principal-axis segment for linear types (for Phase 9 length estimation)
-                if ctype in ("longitudinal", "transverse"):
-                    if metrics.get("axis_segment_xy") is not None:
-                        result_entry["axis_segment_xy"] = metrics.get("axis_segment_xy")
-                    if metrics.get("axis_length_px") is not None:
-                        result_entry["axis_length_px"] = metrics.get("axis_length_px")
-                if child.get('split_group_id') is not None:
-                    result_entry["split_group_id"] = int(child.get('split_group_id'))
-                if child.get('child_index') is not None:
-                    result_entry["split_child_index"] = int(child.get('child_index'))
-                if child_overlay_path is not None:
-                    result_entry["overlay_path"] = child_overlay_path
-                if width_summary is not None:
-                    result_entry["width_summary"] = width_summary
-                if width_strips is not None:
-                    result_entry["strip_profiles"] = width_strips
-                results.append(result_entry)
-                totals[ctype] = totals.get(ctype, 0) + 1
-
-        if not results:
-            # Still write an empty record for traceability
-            out_json = {
-                "track_id": track_id,
-                "frame_id": frame_id,
-                "polygons": [],
-                "summary": {"longitudinal": 0, "transverse": 0, "alligator": 0},
-            }
-            save_json(out_json, os.path.join(output_dir, f"crack_{track_id:06d}_best_classification.json"))
-            # skip overlay save if no crack polygons
-            processed_tracks += 1
-            continue
-
-        # Save overlay
-        out_img_path = os.path.join(output_dir, f"crack_{track_id:06d}_best_classification.png")
-        cv2.imwrite(out_img_path, overlay)
-        out_debug_path = None
-        if CRACK_CLS_VERBOSE_OVERLAY:
-            out_debug_path = os.path.join(output_dir, f"crack_{track_id:06d}_best_classification_debug.png")
-            cv2.imwrite(out_debug_path, overlay_debug)
-        written += 1
-
-        # Save per-track JSON
-        summary = {
-            "longitudinal": int(sum(1 for r in results if r["type"] == "longitudinal")),
-            "transverse": int(sum(1 for r in results if r["type"] == "transverse")),
-            "alligator": int(sum(1 for r in results if r["type"] == "alligator")),
+        tracker.record()
+        return {
+            "status": "completed",
+            "output_dir": output_dir,
+            "tracks_processed": len(results)
         }
-        out_json = {
-            "track_id": track_id,
-            "frame_id": frame_id,
-            "polygons": results,
-            "summary": summary,
-            "overlay_path": out_img_path,
-            "overlay_debug_path": out_debug_path,
-        }
-        if all_child_overlays:
-            out_json["child_overlays"] = all_child_overlays
-        save_json(out_json, os.path.join(output_dir, f"crack_{track_id:06d}_best_classification.json"))
-        processed_tracks += 1
-
-    return {
-        "tracks_processed": processed_tracks,
-        "overlays_written": written,
-        "totals": totals,
-        "output_dir": output_dir,
-    }

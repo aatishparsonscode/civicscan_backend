@@ -13,7 +13,8 @@ from config import (
     PHASE1_FRAME_BATCH_SIZE, PHASE1_TILE_BATCH_SIZE, PHASE1_AUTO_BATCH_SIZE
 )
 from schemas import RawDetection, RawDetectionsFrame, ImageSize, save_json
-from utils import bbox_of_polygon, draw_polygon_overlay, generate_uuid
+from utils import bbox_of_polygon, draw_polygon_overlay, generate_uuid, should_save_debug_outputs
+from resource_monitor import PhaseResourceTracker, log_resources
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +239,7 @@ class YOLOCrackDetector:
     def _process_tiles_batch(self, tiles: List[np.ndarray],
                             tile_batch_size: int = PHASE1_TILE_BATCH_SIZE) -> List[Any]:
         """
-        Process tiles in batches through YOLO GPU.
+        Process tiles in batches through YOLO GPU with adaptive OOM recovery.
 
         Args:
             tiles: List of tile images
@@ -248,10 +249,12 @@ class YOLOCrackDetector:
             List of YOLO results (one per tile)
         """
         all_results = []
+        current_batch_size = tile_batch_size
 
         # Process tiles in batches
-        for i in range(0, len(tiles), tile_batch_size):
-            tile_batch = tiles[i:i+tile_batch_size]
+        i = 0
+        while i < len(tiles):
+            tile_batch = tiles[i:i+current_batch_size]
 
             try:
                 # Single batched GPU inference call
@@ -265,23 +268,44 @@ class YOLOCrackDetector:
                 )
 
                 all_results.extend(batch_results)
+                i += current_batch_size
+
+            except RuntimeError as e:
+                # Check if it's a CUDA OOM error
+                if "out of memory" in str(e).lower() or "cuda" in str(e).lower():
+                    logger.warning(f"CUDA OOM processing tile batch {i}-{i+len(tile_batch)} with batch_size={current_batch_size}: {e}")
+
+                    # Clear GPU cache before retry
+                    if self.device.startswith("cuda"):
+                        torch.cuda.empty_cache()
+                        logger.info("Cleared CUDA cache")
+
+                    # Progressive fallback: reduce batch size
+                    if current_batch_size > 8:
+                        # Try half batch size
+                        new_batch_size = max(8, current_batch_size // 2)
+                        logger.info(f"Retrying with reduced batch size: {current_batch_size} -> {new_batch_size}")
+                        current_batch_size = new_batch_size
+                        continue  # Retry same batch with smaller size
+                    elif current_batch_size > 1:
+                        # Try individual processing
+                        logger.info("Falling back to individual tile processing")
+                        current_batch_size = 1
+                        continue  # Retry same batch with size 1
+                    else:
+                        # Even individual tile failed - skip it
+                        logger.error(f"Failed to process individual tile at index {i} even after OOM recovery - skipping")
+                        i += 1
+                        if self.device.startswith("cuda"):
+                            torch.cuda.empty_cache()
+                else:
+                    # Non-OOM error - log and skip batch
+                    logger.error(f"Non-OOM error processing tile batch {i}-{i+len(tile_batch)}: {e}")
+                    i += len(tile_batch)
 
             except Exception as e:
-                logger.warning(f"Error processing tile batch {i}-{i+len(tile_batch)}: {e}")
-                # Fallback: process tiles individually
-                for tile in tile_batch:
-                    try:
-                        result = self.model(
-                            tile,
-                            conf=YOLO_CONF,
-                            verbose=False,
-                            device=self.device,
-                            half=self.use_half
-                        )
-                        all_results.extend(result)
-                    except Exception as e2:
-                        logger.error(f"Error processing individual tile: {e2}")
-                        continue
+                logger.error(f"Unexpected error processing tile batch {i}-{i+len(tile_batch)}: {e}")
+                i += len(tile_batch)
 
         return all_results
 
@@ -353,35 +377,68 @@ class YOLOCrackDetector:
         """
         Process a batch of images with tiled YOLO inference.
 
+        Optimized to pool tiles across all images for better GPU utilization.
+
         Args:
-            images: List of images to process (typically 2-8 images)
+            images: List of images to process (typically 2-16 images)
 
         Returns:
             List of detection lists, one per image
         """
-        all_detections = []
+        if not images:
+            return []
 
-        for image in images:
-            # Generate tiles for this image
+        # Step 1: Generate tiles from ALL images and track their source
+        all_tiles = []
+        tile_metadata = []  # List of (image_idx, tile_coords)
+
+        for img_idx, image in enumerate(images):
             tiles, tile_coords = self._generate_tiles(image)
 
             if not tiles:
-                logger.warning("No valid tiles generated for image")
+                logger.warning(f"No valid tiles generated for image {img_idx}")
+                continue
+
+            logger.debug(f"Image {img_idx} ({image.shape}): generated {len(tiles)} tiles")
+
+            # Add tiles and track their source image
+            all_tiles.extend(tiles)
+            for coords in tile_coords:
+                tile_metadata.append((img_idx, coords))
+
+        if not all_tiles:
+            logger.warning("No valid tiles generated for any image in batch")
+            return [[] for _ in images]
+
+        # Step 2: Batch process ALL tiles through GPU (pooled across frames)
+        device_label = "GPU" if self.device.startswith("cuda") else "CPU"
+        logger.info(f"[{device_label}] Processing {len(all_tiles)} tiles from {len(images)} frames "
+                   f"in batches of {PHASE1_TILE_BATCH_SIZE}")
+
+        all_tile_results = self._process_tiles_batch(all_tiles, PHASE1_TILE_BATCH_SIZE)
+
+        # Step 3: Group results back by source image
+        # Create per-image lists
+        image_tile_results = [[] for _ in images]
+        image_tile_coords = [[] for _ in images]
+
+        for tile_result, (img_idx, coords) in zip(all_tile_results, tile_metadata):
+            image_tile_results[img_idx].append(tile_result)
+            image_tile_coords[img_idx].append(coords)
+
+        # Step 4: Convert tile results to detections per image
+        all_detections = []
+        for img_idx in range(len(images)):
+            tile_results = image_tile_results[img_idx]
+            tile_coords = image_tile_coords[img_idx]
+
+            if not tile_results:
                 all_detections.append([])
                 continue
 
-            logger.debug(f"Generated {len(tiles)} tiles for image {image.shape}")
-
-            # Batch process all tiles through GPU
-            device_label = "GPU" if self.device.startswith("cuda") else "CPU"
-            logger.info(f"[{device_label}] Processing {len(tiles)} tiles in batches of {PHASE1_TILE_BATCH_SIZE}")
-            tile_results = self._process_tiles_batch(tiles, PHASE1_TILE_BATCH_SIZE)
-
-            # Convert tile results to full-frame detections
             detections = self._tiles_to_detections(tile_results, tile_coords)
-
             all_detections.append(detections)
-            logger.info(f"Found {len(detections)} detections in image")
+            logger.info(f"Image {img_idx}: found {len(detections)} detections")
 
         return all_detections
 
@@ -438,8 +495,9 @@ def process_frame(frame_path: str, model: YOLOCrackDetector, output_dir: str = "
             'class': det.class_name
         })
 
-    overlay_image = draw_polygon_overlay(image, polygon_data)
-    cv2.imwrite(overlay_path, overlay_image)
+    if should_save_debug_outputs():
+        overlay_image = draw_polygon_overlay(image, polygon_data)
+        cv2.imwrite(overlay_path, overlay_image)
 
     logger.info(f"Processed frame {frame_number}: {len(detections)} detections saved")
     return len(detections)
@@ -465,123 +523,134 @@ def process_all_frames(frames_dir: str = "video_frames",
     Returns:
         Summary statistics
     """
-    # Initialize model
-    model = YOLOCrackDetector(model_path, device=device, half_precision=half_precision)
+    with PhaseResourceTracker("phase1", logger) as tracker:
+        # Initialize model
+        log_resources("phase1-model-load-start", logger)
+        model = YOLOCrackDetector(model_path, device=device, half_precision=half_precision)
+        log_resources("phase1-model-load-end", logger)
+        tracker.record()
 
-    # Create output directory
-    os.makedirs(output_dir, exist_ok=True)
+        # Create output directory
+        os.makedirs(output_dir, exist_ok=True)
 
-    # Get all frame files
-    frame_files = []
-    for filename in os.listdir(frames_dir):
-        if filename.startswith("frame_") and filename.endswith(".png"):
-            frame_files.append(os.path.join(frames_dir, filename))
+        # Get all frame files
+        frame_files = []
+        for filename in os.listdir(frames_dir):
+            if filename.startswith("frame_") and filename.endswith(".png"):
+                frame_files.append(os.path.join(frames_dir, filename))
 
-    frame_files.sort()
+        frame_files.sort()
 
-    if not frame_files:
-        raise ValueError(f"No frame files found in {frames_dir}")
+        if not frame_files:
+            raise ValueError(f"No frame files found in {frames_dir}")
 
-    # Determine batch size
-    if batch_size is None:
-        batch_size = PHASE1_FRAME_BATCH_SIZE
+        # Determine batch size
+        if batch_size is None:
+            batch_size = PHASE1_FRAME_BATCH_SIZE
 
-    device_label = "GPU" if model.device.startswith("cuda") else "CPU"
-    logger.info(f"Phase 1 [{device_label}]: Processing {len(frame_files)} frames with batch size {batch_size}")
+        device_label = "GPU" if model.device.startswith("cuda") else "CPU"
+        logger.info(f"Phase 1 [{device_label}]: Processing {len(frame_files)} frames with batch size {batch_size}")
 
-    total_detections = 0
-    processed_frames = 0
+        total_detections = 0
+        processed_frames = 0
+        save_debug = should_save_debug_outputs()
+        num_batches = (len(frame_files) + batch_size - 1) // batch_size
 
-    # Stream through frames in batches
-    for batch_start in range(0, len(frame_files), batch_size):
-        batch_paths = frame_files[batch_start:batch_start+batch_size]
+        # Stream through frames in batches
+        for batch_idx, batch_start in enumerate(range(0, len(frame_files), batch_size), 1):
+            batch_paths = frame_files[batch_start:batch_start+batch_size]
 
-        try:
-            # Load batch into memory
-            batch_images = []
-            batch_frame_numbers = []
+            try:
+                # Load batch into memory
+                batch_images = []
+                batch_frame_numbers = []
 
-            for frame_path in batch_paths:
-                image = cv2.imread(frame_path)
-                if image is None:
-                    logger.warning(f"Could not load image: {frame_path}")
+                for frame_path in batch_paths:
+                    image = cv2.imread(frame_path)
+                    if image is None:
+                        logger.warning(f"Could not load image: {frame_path}")
+                        continue
+
+                    batch_images.append(image)
+
+                    # Extract frame number
+                    frame_filename = os.path.basename(frame_path)
+                    frame_number = int(frame_filename.split('_')[1].split('.')[0])
+                    batch_frame_numbers.append(frame_number)
+
+                if not batch_images:
+                    logger.warning("No valid images in batch")
                     continue
 
-                batch_images.append(image)
+                # Batch inference
+                logger.info(f"[phase1-batch-{batch_idx}/{num_batches}] Processing {len(batch_images)} frames")
+                batch_detections = model.run_batch_inference(batch_images)
 
-                # Extract frame number
-                frame_filename = os.path.basename(frame_path)
-                frame_number = int(frame_filename.split('_')[1].split('.')[0])
-                batch_frame_numbers.append(frame_number)
+                # Save results for each frame
+                for frame_path, image, frame_number, detections in zip(
+                    batch_paths[:len(batch_images)],
+                    batch_images,
+                    batch_frame_numbers,
+                    batch_detections
+                ):
+                    H, W = image.shape[:2]
 
-            if not batch_images:
-                logger.warning("No valid images in batch")
+                    # Create frame detection object
+                    frame_detections = RawDetectionsFrame(
+                        frame_id=frame_number,
+                        image_size=ImageSize(width=W, height=H),
+                        detections=detections
+                    )
+
+                    # Save JSON
+                    json_filename = f"frame_{frame_number:06d}.json"
+                    json_path = os.path.join(output_dir, json_filename)
+                    save_json(frame_detections, json_path)
+
+                    # Create and save overlay
+                    overlay_filename = f"frame_{frame_number:06d}_overlay.png"
+                    overlay_path = os.path.join(output_dir, overlay_filename)
+
+                    # Convert detections to format expected by draw_polygon_overlay
+                    polygon_data = []
+                    for det in detections:
+                        polygon_data.append({
+                            'id': det.id,
+                            'polygon': det.polygon,
+                            'score': det.score,
+                            'class': det.class_name
+                        })
+
+                    if save_debug:
+                        overlay_image = draw_polygon_overlay(image, polygon_data)
+                        cv2.imwrite(overlay_path, overlay_image)
+
+                    total_detections += len(detections)
+                    processed_frames += 1
+
+                # Clear batch from memory
+                del batch_images
+                torch.cuda.empty_cache()
+
+                # Record resources after each batch
+                tracker.record()
+
+                if processed_frames % 10 == 0:
+                    logger.info(f"Processed {processed_frames}/{len(frame_files)} frames, "
+                              f"{total_detections} total detections")
+
+            except Exception as e:
+                logger.error(f"Error processing batch starting at {batch_start}: {e}")
                 continue
 
-            # Batch inference
-            batch_detections = model.run_batch_inference(batch_images)
+        # Return summary
+        summary = {
+            "processed_frames": processed_frames,
+            "total_frames": len(frame_files),
+            "total_detections": total_detections,
+            "avg_detections_per_frame": total_detections / max(processed_frames, 1),
+            "batch_size": batch_size
+        }
 
-            # Save results for each frame
-            for frame_path, image, frame_number, detections in zip(
-                batch_paths[:len(batch_images)],
-                batch_images,
-                batch_frame_numbers,
-                batch_detections
-            ):
-                H, W = image.shape[:2]
-
-                # Create frame detection object
-                frame_detections = RawDetectionsFrame(
-                    frame_id=frame_number,
-                    image_size=ImageSize(width=W, height=H),
-                    detections=detections
-                )
-
-                # Save JSON
-                json_filename = f"frame_{frame_number:06d}.json"
-                json_path = os.path.join(output_dir, json_filename)
-                save_json(frame_detections, json_path)
-
-                # Create and save overlay
-                overlay_filename = f"frame_{frame_number:06d}_overlay.png"
-                overlay_path = os.path.join(output_dir, overlay_filename)
-
-                # Convert detections to format expected by draw_polygon_overlay
-                polygon_data = []
-                for det in detections:
-                    polygon_data.append({
-                        'id': det.id,
-                        'polygon': det.polygon,
-                        'score': det.score,
-                        'class': det.class_name
-                    })
-
-                overlay_image = draw_polygon_overlay(image, polygon_data)
-                cv2.imwrite(overlay_path, overlay_image)
-
-                total_detections += len(detections)
-                processed_frames += 1
-
-            # Clear batch from memory
-            del batch_images
-            torch.cuda.empty_cache()
-
-            if processed_frames % 10 == 0:
-                logger.info(f"Processed {processed_frames}/{len(frame_files)} frames, "
-                          f"{total_detections} total detections")
-
-        except Exception as e:
-            logger.error(f"Error processing batch starting at {batch_start}: {e}")
-            continue
-
-    # Return summary
-    summary = {
-        "processed_frames": processed_frames,
-        "total_frames": len(frame_files),
-        "total_detections": total_detections,
-        "avg_detections_per_frame": total_detections / max(processed_frames, 1),
-        "batch_size": batch_size
-    }
-
-    logger.info(f"Phase 1 complete: {summary}")
-    return summary
+        logger.info(f"Phase 1 complete: {summary}")
+        return summary

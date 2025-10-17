@@ -862,6 +862,25 @@ async def start_processing(
 
     # Choose processing mode: Batch or Local
     if USE_BATCH_MODE:
+        # Re-upload updated metadata to S3 with config
+        try:
+            import boto3
+            s3_client = boto3.client('s3')
+            s3_bucket = os.environ.get("S3_BUCKET", "civicscan-dev-data")
+            s3_prefix = os.environ.get("S3_PREFIX", "jobs").rstrip("/")
+            metadata_key = f"{s3_prefix}/{job_id}/metadata.json"
+
+            s3_client.put_object(
+                Bucket=s3_bucket,
+                Key=metadata_key,
+                Body=json.dumps(job, default=str),
+                ContentType='application/json'
+            )
+            logger.info(f"Updated metadata uploaded to S3: s3://{s3_bucket}/{metadata_key}")
+        except Exception as e:
+            logger.error(f"Failed to upload updated metadata to S3: {e}")
+            # Don't fail the job submission if S3 upload fails
+
         # Submit to AWS Batch
         batch_client = get_batch_client()
         batch_job_id = batch_client.submit_job(job_id, config.model_dump())

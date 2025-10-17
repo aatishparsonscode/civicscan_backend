@@ -16,6 +16,42 @@ except Exception:  # noqa: BLE001
     SuperPoint = None  # type: ignore
     _HAS_LIGHTGLUE = False
 
+SUPERPOINT_SENTINEL_VALUE = -1.0
+
+if _HAS_LIGHTGLUE:
+    try:
+        import lightglue.superpoint as _lightglue_superpoint
+
+        if not getattr(_lightglue_superpoint, "_civicscan_padding_enabled", False):
+            _ORIGINAL_TOP_K = _lightglue_superpoint.top_k_keypoints
+
+            def _top_k_with_padding(keypoints: torch.Tensor, scores: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+                kp, sc = _ORIGINAL_TOP_K(keypoints, scores, k)
+                if k is None or k <= 0:
+                    return kp, sc
+
+                target = int(k)
+                if kp.shape[0] >= target:
+                    return kp, sc
+
+                pad = target - kp.shape[0]
+                if pad <= 0:
+                    return kp, sc
+
+                coord_pad = kp.new_full((pad, kp.shape[1]), SUPERPOINT_SENTINEL_VALUE)
+                score_pad = sc.new_full((pad,), SUPERPOINT_SENTINEL_VALUE)
+                kp = torch.cat([kp, coord_pad], dim=0)
+                sc = torch.cat([sc, score_pad], dim=0)
+                return kp, sc
+
+            _lightglue_superpoint.top_k_keypoints = _top_k_with_padding  # type: ignore[assignment]
+            _lightglue_superpoint._civicscan_padding_enabled = True
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).debug(
+            "Unable to patch SuperPoint top_k_keypoints for padding fallback",
+            exc_info=True,
+        )
+
 
 from config import (
     SCALES, LOWE_RATIO, RANSAC_CONFIDENCE,
@@ -36,17 +72,22 @@ from utils import (
     apply_image_filter_variant,
     apply_image_filter_variant_gpu,
     get_filter_variant_suffix,
+    should_save_debug_outputs,
 )
 
 logger = logging.getLogger(__name__)
 
 
-GPU_OPTIMIZED_SCALES = [1.0, 0.5]
+GPU_OPTIMIZED_SCALES = [1.0, 0.6, 0.35]
 GPU_FILTER_VARIANT_KEYS = {
     ("original", "default"),
-    ("clahe", "aggressive"),
-    ("blackhat", "thick"),
-    ("tophat", "small")
+    ("tophat", "small"),
+    ("gaussian", "strong"),
+    ("sobel", "x"),
+    ("sobel", "y"),
+    ("laplacian", "default"),
+    ("median", "denoise"),
+    ("median", "strong"),
 }
 
 
@@ -264,6 +305,24 @@ class MultiScaleKeypointMatcher:
             return np.array([])
         return descriptors.astype(np.float32, copy=False)
 
+    @staticmethod
+    def _filter_superpoint_padding(
+        keypoints: np.ndarray,
+        scores: np.ndarray,
+        descriptors: Optional[np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        if keypoints.size == 0:
+            return keypoints, scores, descriptors
+
+        valid_mask = (scores >= 0) & np.all(keypoints >= 0, axis=1)
+        if not np.any(valid_mask):
+            return keypoints[:0], scores[:0], descriptors[:0] if descriptors is not None else None
+
+        filtered_kp = keypoints[valid_mask]
+        filtered_scores = scores[valid_mask]
+        filtered_desc = descriptors[valid_mask] if descriptors is not None else None
+        return filtered_kp, filtered_scores, filtered_desc
+
     def _superpoint_detect_batch(
         self,
         superpoint_model: "SuperPoint",
@@ -343,6 +402,13 @@ class MultiScaleKeypointMatcher:
 
             descriptors_np = aligned_descriptors.contiguous().numpy().astype(np.float32, copy=False)
 
+            keypoints_np, scores_np, descriptors_np = self._filter_superpoint_padding(
+                keypoints_np, scores_np, descriptors_np
+            )
+            if keypoints_np.size == 0:
+                results.append(([], None, None))
+                continue
+
             # Convert to cv2.KeyPoint objects
             scale_factor = max(scale_factor, 1e-6)
             keypoint_size = max(self.superpoint_min_size, self.superpoint_base_size * scale_factor)
@@ -416,6 +482,12 @@ class MultiScaleKeypointMatcher:
         descriptors_np = aligned_descriptors.contiguous().numpy()
         descriptors_np = descriptors_np.astype(np.float32, copy=False)
 
+        keypoints_np, scores_np, descriptors_np = self._filter_superpoint_padding(
+            keypoints_np, scores_np, descriptors_np
+        )
+        if keypoints_np.size == 0:
+            return [], None, None
+
         scale_factor = max(scale_factor, 1e-6)
         keypoint_size = max(self.superpoint_min_size, self.superpoint_base_size * scale_factor)
 
@@ -476,6 +548,8 @@ class MultiScaleKeypointMatcher:
         Returns:
             Dictionary mapping (scale, filter_key) -> (keypoints, descriptors)
         """
+        save_scale_images = bool(save_scale_images and should_save_debug_outputs())
+
         features: Dict[Tuple[float, str], Tuple[List[cv2.KeyPoint], np.ndarray]] = {}
         use_cuda_detector = self.cuda_enabled and self.cuda_detector is not None
         use_cuda_filters = use_cuda_detector and hasattr(cv2, "cuda")
@@ -515,15 +589,6 @@ class MultiScaleKeypointMatcher:
             if scaled_gpu is None and use_cuda_detector:
                 scaled_gpu = cv2.cuda_GpuMat()
                 scaled_gpu.upload(scaled_img)
-
-            if not use_cuda_filters:
-                scaled_gpu_mats = [None] * len(images)
-                for idx, cached in enumerate(scaled_cpu_cache):
-                    if cached is None:
-                        if scale == 1.0:
-                            scaled_cpu_cache[idx] = images[idx]
-                        else:
-                            scaled_cpu_cache[idx] = cv2.resize(images[idx], (new_width, new_height))
 
             for base_filter, variant, params in self.filter_variants:
                 filter_key = f"{base_filter}_{variant}" if base_filter != "original" else "original"
@@ -716,6 +781,8 @@ class MultiScaleKeypointMatcher:
         if not images:
             return []
 
+        save_scale_images = bool(save_scale_images and should_save_debug_outputs())
+
         if frame_ids is None:
             frame_ids = [None] * len(images)
         elif len(frame_ids) != len(images):
@@ -822,9 +889,15 @@ class MultiScaleKeypointMatcher:
 
                 filtered_images: List[np.ndarray] = []
                 for idx, scaled_gpu in enumerate(scaled_gpu_mats):
+                    frame_label = frame_ids[idx] if frame_ids is not None and idx < len(frame_ids) else idx
+                    logger.debug("Processing frame %s at scale %.3f filter %s (idx=%d)",
+                               frame_label, scale, filter_key, idx)
+
                     filtered_gpu = None
+                    filtered_img = None
                     if use_cuda_filters and scaled_gpu is not None:
                         try:
+                            logger.debug("Applying CUDA filter %s for frame %s", filter_key, frame_label)
                             filtered_gpu = apply_image_filter_variant_gpu(
                                 scaled_gpu,
                                 base_filter,
@@ -832,11 +905,11 @@ class MultiScaleKeypointMatcher:
                                 params,
                                 stream=cuda_stream,
                             )
+                            logger.info(f"Applied CUDA filter {filter_key} for frame {frame_ids[idx]} at scale {scale}")
                             if filtered_gpu is not None and cuda_stream is not None:
                                 cuda_stream.waitForCompletion()
                         except Exception as exc:  # noqa: BLE001
-                            frame_label = frame_ids[idx] if frame_ids is not None and idx < len(frame_ids) else idx
-                            logger.warning(
+                            logger.error(
                                 "CUDA filter %s failed for frame %s; disabling CUDA filters: %s",
                                 filter_key,
                                 frame_label,
@@ -849,9 +922,11 @@ class MultiScaleKeypointMatcher:
                     if filtered_gpu is not None:
                         try:
                             filtered_img = filtered_gpu.download()
+                            logger.debug("Downloaded filtered image for frame %s: shape=%s, dtype=%s",
+                                       frame_label, filtered_img.shape if filtered_img is not None else "None",
+                                       filtered_img.dtype if filtered_img is not None else "None")
                         except Exception as exc:  # noqa: BLE001
-                            frame_label = frame_ids[idx] if frame_ids is not None and idx < len(frame_ids) else idx
-                            logger.warning(
+                            logger.error(
                                 "CUDA download failed for frame %s; disabling CUDA filters: %s",
                                 frame_label,
                                 exc,
@@ -860,32 +935,89 @@ class MultiScaleKeypointMatcher:
                             base_gpu_mats = [None] * len(images)
                             filtered_img = None
 
-                    if filtered_gpu is None:
+                    if filtered_img is None:
                         scaled_cpu = scaled_cpu_cache[idx]
+                        logger.debug("Using CPU filter for frame %s, scaled_cpu is %s",
+                                   frame_label, "None" if scaled_cpu is None else f"array shape={scaled_cpu.shape}")
+
                         if scaled_cpu is None:
                             if scale == 1.0:
                                 scaled_cpu = images[idx]
+                                logger.debug("Using original image for frame %s at scale 1.0: shape=%s",
+                                           frame_label, scaled_cpu.shape if scaled_cpu is not None else "None")
                             else:
+                                logger.debug("Resizing image for frame %s from %s to %dx%d",
+                                           frame_label, images[idx].shape, new_width, new_height)
                                 scaled_cpu = cv2.resize(images[idx], (new_width, new_height))
+                                logger.debug("Resized image for frame %s: shape=%s", frame_label, scaled_cpu.shape)
                             scaled_cpu_cache[idx] = scaled_cpu
+
+                        logger.debug("Applying CPU filter %s to frame %s (input shape=%s)",
+                                   filter_key, frame_label, scaled_cpu.shape if scaled_cpu is not None else "None")
                         filtered_img = apply_image_filter_variant(
                             scaled_cpu,
                             base_filter,
                             variant,
                             params,
                         )
+                        logger.debug("CPU filter result for frame %s: shape=%s, dtype=%s, size=%s",
+                                   frame_label,
+                                   filtered_img.shape if filtered_img is not None else "None",
+                                   filtered_img.dtype if filtered_img is not None else "None",
+                                   filtered_img.size if filtered_img is not None else "None")
+
+                    # Validate filtered image before adding to list
+                    if filtered_img is None:
+                        logger.error("Filtered image is None for frame %s at scale %.3f filter %s!",
+                                   frame_label, scale, filter_key)
+                    elif filtered_img.size == 0:
+                        logger.error("Filtered image has size 0 for frame %s at scale %.3f filter %s: shape=%s",
+                                   frame_label, scale, filter_key, filtered_img.shape)
+                    else:
+                        logger.debug("Filtered image valid for frame %s: shape=%s, size=%d",
+                                   frame_label, filtered_img.shape, filtered_img.size)
 
                     filtered_images.append(filtered_img)
 
                 if save_scale_images:
                     for frame_id, filtered_img in zip(frame_ids, filtered_images):
                         if frame_id is None:
+                            logger.debug("Skipping save for None frame_id")
                             continue
+
                         scale_dir = "keypoint_traces/scales"
                         os.makedirs(scale_dir, exist_ok=True)
                         scale_filename = f"frame_{frame_id:06d}_scale_{scale:.3f}{filter_suffix}.png"
                         scale_path = os.path.join(scale_dir, scale_filename)
-                        cv2.imwrite(scale_path, filtered_img)
+
+                        # Validate image before writing
+                        if filtered_img is None:
+                            logger.error("Cannot save scale image for frame %d: filtered_img is None (scale=%.3f, filter=%s)",
+                                       frame_id, scale, filter_key)
+                            continue
+
+                        if not isinstance(filtered_img, np.ndarray):
+                            logger.error("Cannot save scale image for frame %d: filtered_img is not ndarray, type=%s",
+                                       frame_id, type(filtered_img))
+                            continue
+
+                        if filtered_img.size == 0:
+                            logger.error("Cannot save scale image for frame %d: filtered_img has size 0 (shape=%s, scale=%.3f, filter=%s)",
+                                       frame_id, filtered_img.shape, scale, filter_key)
+                            continue
+
+                        logger.debug("Saving scale image for frame %d: %s (shape=%s, dtype=%s, size=%d)",
+                                   frame_id, scale_filename, filtered_img.shape, filtered_img.dtype, filtered_img.size)
+
+                        try:
+                            success = cv2.imwrite(scale_path, filtered_img)
+                            if not success:
+                                logger.error("cv2.imwrite returned False for frame %d at %s", frame_id, scale_path)
+                            else:
+                                logger.debug("Successfully saved scale image to: %s", scale_path)
+                        except Exception as exc:
+                            logger.error("Exception during cv2.imwrite for frame %d at %s: %s (image shape=%s, dtype=%s, size=%d)",
+                                       frame_id, scale_path, exc, filtered_img.shape, filtered_img.dtype, filtered_img.size)
 
                 logger.info(f"[GPU] SuperPoint batch processing {len(filtered_images)} images at scale {scale} filter {filter_key}")
                 batched_results = self._superpoint_detect_batch(superpoint_model, filtered_images, scale)
@@ -926,6 +1058,35 @@ class MultiScaleKeypointMatcher:
                         keypoints = [keypoints[idx] for idx in order]
                         descriptors = descriptors[order]
                         scores = scores[order]
+
+                    grid_frac = GRID_CELL_FRAC / scale
+                    min_features = max(1, int(MIN_FEATURES_PER_CELL * scale))
+                    spatial_keypoints = ensure_spatial_distribution(
+                        filtered_img,
+                        keypoints,
+                        grid_frac,
+                        min_features,
+                        fill_missing=False,
+                    )
+                    index_lookup = {id(kp): idx for idx, kp in enumerate(keypoints)}
+                    selected_indices = [
+                        index_lookup.get(id(kp)) for kp in spatial_keypoints
+                    ]
+                    selected_indices = [idx for idx in selected_indices if idx is not None]
+
+                    if not selected_indices:
+                        logger.warning(
+                            "Spatial filtering removed all SuperPoint features at scale %s filter %s for frame %s",
+                            scale,
+                            filter_key,
+                            frame_id,
+                        )
+                        features[(scale, filter_key)] = ([], np.array([]))
+                        continue
+
+                    keypoints = [keypoints[idx] for idx in selected_indices]
+                    descriptors = descriptors[selected_indices]
+                    scores = scores[selected_indices]
 
                     descriptors = descriptors.astype(np.float32, copy=False)
 
@@ -1457,8 +1618,9 @@ def process_frame_pair_keypoints(frame_A_id: int, frame_B_id: int,
     save_json(pair_result, pair_path)
 
     # Create overlay images
-    image_A_color = cv2.imread(frame_A_path)
-    image_B_color = cv2.imread(frame_B_path)
+    save_debug = should_save_debug_outputs()
+    image_A_color = cv2.imread(frame_A_path) if save_debug else None
+    image_B_color = cv2.imread(frame_B_path) if save_debug else None
 
     if image_A_color is not None and image_B_color is not None:
         overlay_A = draw_keypoint_overlay(image_A_color, keypoints_A, keypoints_B, is_frame_A=True)

@@ -34,8 +34,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from resource_monitor import PhaseResourceTracker
 from coordinate_overlay_service import apply_homography
 from schemas import load_json, save_json
+from utils import should_save_debug_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -608,6 +610,9 @@ def _write_histogram_image(
     color: Tuple[int, int, int] = (0, 165, 255),
     hist: Optional[Dict[str, Any]] = None,
 ) -> bool:
+    if not should_save_debug_outputs():
+        return False
+
     arr = np.array(list(widths), dtype=np.float32)
     if arr.size == 0:
         return False
@@ -732,545 +737,67 @@ def _write_histogram_image(
 
 def measure_widths_phase9(
     phase8_dir: str = "phase8_crack_classification",
-    calib_dir: str = "calibration",
+    papers_dir: str = "calibration",
     output_dir: str = "phase9_measurements",
+    frames_dir: str = "video_frames",
 ) -> Dict[str, Any]:
-    """Measure crack widths in world units using per-paper homographies."""
-    os.makedirs(output_dir, exist_ok=True)
+    with PhaseResourceTracker("phase9", logger) as tracker:
+        os.makedirs(output_dir, exist_ok=True)
 
-    papers = _load_papers(calib_dir)
-    if not papers:
-        logger.warning("Phase9: no calibration papers available in %s", calib_dir)
-        return {"status": "no_calibration", "output_dir": output_dir}
-
-    units = "mm"
-
-    tracks_processed = 0
-    segments_mapped = 0
-    overlays_written = 0
-    histograms_written = 0
-
-    overlays_dir = os.path.join(output_dir, "overlays")
-    os.makedirs(overlays_dir, exist_ok=True)
-    hist_dir = os.path.join(output_dir, "histograms")
-    os.makedirs(hist_dir, exist_ok=True)
-
-    all_track_widths: List[float] = []
-    all_track_widths_inside: List[float] = []
-    all_track_widths_outside: List[float] = []
-
-    for name in sorted(os.listdir(phase8_dir)):
-        if not (name.startswith("crack_") and name.endswith("_best_classification.json")):
-            continue
-        path = os.path.join(phase8_dir, name)
-        try:
-            data = load_json(path)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Phase9: failed to load %s: %s", path, exc)
-            continue
-
-        track_id = _coerce_int(data.get("track_id")) or -1
-        frame_id = _coerce_int(data.get("frame_id")) or -1
-        polygons = data.get("polygons") or []
-        if not isinstance(polygons, list) or not polygons:
-            continue
-
-        out_polys: List[Dict[str, Any]] = []
-        track_widths: List[float] = []
-        track_widths_inside: List[float] = []
-        track_widths_outside: List[float] = []
-
-        overlay_all: Optional[np.ndarray] = None
-        overlay_inside: Optional[np.ndarray] = None
-        overlay_outside: Optional[np.ndarray] = None
-        overlay_axis: Optional[np.ndarray] = None
-        label_count_all = 0
-        label_count_inside = 0
-        label_count_outside = 0
-        label_count_axis = 0
-
-        frame_img_path = os.path.join("video_frames", f"frame_{int(frame_id):06d}.png")
-        if os.path.exists(frame_img_path):
-            try:
-                base = cv2.imread(frame_img_path, cv2.IMREAD_COLOR)
-                if base is not None:
-                    overlay_all = base.copy()
-                    overlay_inside = base.copy()
-                    overlay_outside = base.copy()
-                    overlay_axis = base.copy()
-            except Exception:
-                overlay_all = overlay_inside = overlay_outside = overlay_axis = None
-
-        for poly in polygons:
-            if not isinstance(poly, dict):
-                continue
-            entry: Dict[str, Any] = {
-                "source_index": poly.get("source_index"),
-                "type": poly.get("type"),
-                "origin": poly.get("origin"),
-                "split_group_id": poly.get("split_group_id"),
-                "split_child_index": poly.get("split_child_index"),
-                "width_summary_px": poly.get("width_summary"),
-            }
-
-            axis_seg = poly.get("axis_segment_xy")
-            axis_p0: Optional[np.ndarray] = None
-            axis_p1: Optional[np.ndarray] = None
-            if isinstance(axis_seg, list) and len(axis_seg) == 2:
-                try:
-                    axis_p0 = np.array([float(axis_seg[0][0]), float(axis_seg[0][1])], dtype=np.float64)
-                    axis_p1 = np.array([float(axis_seg[1][0]), float(axis_seg[1][1])], dtype=np.float64)
-                except Exception:
-                    axis_p0 = axis_p1 = None
-
-            axis_segments_multi: List[Dict[str, Any]] = []
-            axis_multi_total_world = 0.0
-            axis_multi_total_inside = 0.0
-            axis_multi_total_outside = 0.0
-            axis_multi_total_px = 0.0
-
-            if axis_p0 is not None and axis_p1 is not None:
-                p0_tuple = (float(axis_p0[0]), float(axis_p0[1]))
-                p1_tuple = (float(axis_p1[0]), float(axis_p1[1]))
-                mid = ((p0_tuple[0] + p1_tuple[0]) * 0.5, (p0_tuple[1] + p1_tuple[1]) * 0.5)
-                paper_sel, dist_px = _nearest_paper(papers, mid)
-                if paper_sel is not None:
-                    seg_world = _segment_to_world(paper_sel, [p0_tuple, p1_tuple])
-                    if seg_world is not None:
-                        w0, w1 = seg_world
-                        length = float(np.linalg.norm(w1 - w0))
-                        entry["axis_segment_world"] = [w0.round(6).tolist(), w1.round(6).tolist()]
-                        entry["axis_length_world"] = round(length, 6)
-                        entry["axis_length_px"] = poly.get("axis_length_px")
-                        entry["axis_paper_provenance"] = {
-                            "paper_index": paper_sel.index,
-                            "paper_frame_id": paper_sel.frame_id,
-                            "paper_pixel_centroid": list(paper_sel.pixel_centroid),
-                            "distance_to_paper_px": round(float(dist_px), 3),
-                        }
-
-                axis_len_px_est = float(np.linalg.norm(axis_p1 - axis_p0))
-                if entry.get("type") in ("transverse", "longitudinal") and axis_len_px_est > 1e-6:
-                    axis_measure = _measure_segment_multi_paper(papers, axis_p0, axis_p1, AXIS_SEGMENT_MAX_LENGTH_PX)
-                    axis_segments_multi = axis_measure.get("chunks", [])
-                    axis_multi_total_world = axis_measure.get("total_world", 0.0)
-                    axis_multi_total_inside = axis_measure.get("inside_world", 0.0)
-                    axis_multi_total_outside = axis_measure.get("outside_world", 0.0)
-                    axis_multi_total_px = axis_measure.get("total_px", 0.0)
-
-            if axis_segments_multi:
-                entry["axis_segments_world_multi"] = axis_segments_multi
-                entry["axis_length_world_multi_total"] = round(axis_multi_total_world, 6)
-                entry["axis_length_world_multi_inside"] = round(axis_multi_total_inside, 6)
-                entry["axis_length_world_multi_outside"] = round(axis_multi_total_outside, 6)
-                entry["axis_length_px_multi_total"] = round(axis_multi_total_px, 6)
-
-                if overlay_axis is not None:
-                    for chunk in axis_segments_multi:
-                        seg_xy = chunk.get("segment_xy") or []
-                        if not (isinstance(seg_xy, list) and len(seg_xy) == 2):
-                            continue
-                        p_start = tuple(float(v) for v in seg_xy[0])
-                        p_end = tuple(float(v) for v in seg_xy[1])
-                        length_world = float(chunk.get("length_world", 0.0))
-                        inside_flag = bool(chunk.get("inside_paper", False))
-                        _draw_axis_overlay(
-                            overlay_axis,
-                            p_start,
-                            p_end,
-                            length_world,
-                            inside_flag,
-                            label_count_axis,
-                        )
-                        label_count_axis += 1
-
-            bounding_info: Optional[Dict[str, Any]] = None
-            polygon_area_info: Optional[Dict[str, Any]] = None
-            polygon_pts = poly.get("polygon")
-            if entry.get("type") == "alligator" and polygon_pts:
-                try:
-                    pts = np.array(polygon_pts, dtype=np.float32).reshape(-1, 2)
-                except Exception:
-                    pts = None
-                if pts is not None and pts.shape[0] >= 3:
-                    centroid_px = (
-                        float(np.mean(pts[:, 0])),
-                        float(np.mean(pts[:, 1])),
-                    )
-                    paper_ref, centroid_dist = _nearest_paper(papers, centroid_px)
-                    polygon_area_info = _polygon_world_area_multi_paper(papers, pts, ALLIGATOR_AREA_SAMPLE_PX)
-                    rect = cv2.minAreaRect(pts)
-                    box = cv2.boxPoints(rect)
-                    box = np.array(box, dtype=np.float64)
-
-                    width_measure = _measure_segment_multi_paper(
-                        papers,
-                        box[0],
-                        box[1],
-                        BOUNDING_SEGMENT_MAX_LENGTH_PX,
-                    )
-                    height_measure = _measure_segment_multi_paper(
-                        papers,
-                        box[1],
-                        box[2],
-                        BOUNDING_SEGMENT_MAX_LENGTH_PX,
-                    )
-
-                    center_px = (float(rect[0][0]), float(rect[0][1]))
-                    center_world: Optional[List[float]] = None
-                    if paper_ref is not None:
-                        try:
-                            mapped_center = apply_homography(
-                                paper_ref.homography,
-                                np.array([[center_px[0], center_px[1]]], dtype=np.float32),
-                            )
-                            center_world = mapped_center[0].astype(np.float64).round(6).tolist()
-                        except Exception:
-                            center_world = None
-
-                    corners_info: List[Dict[str, Any]] = []
-                    for corner in box:
-                        corner_tuple = (float(corner[0]), float(corner[1]))
-                        paper_corner, dist_corner = _nearest_paper(papers, corner_tuple)
-                        corner_world = None
-                        paper_index = None
-                        paper_frame_id = None
-                        if paper_corner is not None:
-                            paper_index = paper_corner.index
-                            paper_frame_id = paper_corner.frame_id
-                            try:
-                                mapped_corner = apply_homography(
-                                    paper_corner.homography,
-                                    np.array([[corner_tuple[0], corner_tuple[1]]], dtype=np.float32),
-                                )
-                                corner_world = mapped_corner[0].astype(np.float64).round(6).tolist()
-                            except Exception:
-                                corner_world = None
-                        corners_info.append(
-                            {
-                                "pixel_xy": [corner_tuple[0], corner_tuple[1]],
-                                "world_xy": corner_world,
-                                "paper_index": paper_index,
-                                "paper_frame_id": paper_frame_id,
-                                "distance_to_paper_px": round(float(dist_corner), 3) if np.isfinite(dist_corner) else None,
-                            }
-                        )
-
-                    bounding_info = {
-                        "center_xy": [center_px[0], center_px[1]],
-                        "center_world": center_world,
-                        "size_px": [float(rect[1][0]), float(rect[1][1])],
-                        "angle_deg": float(rect[2]),
-                        "reference_paper_index": paper_ref.index if paper_ref is not None else None,
-                        "reference_paper_frame_id": paper_ref.frame_id if paper_ref is not None else None,
-                        "reference_paper_distance_px": round(float(centroid_dist), 3)
-                        if paper_ref is not None and np.isfinite(centroid_dist)
-                        else None,
-                        "corners": corners_info,
-                        "width_world_total": round(width_measure.get("total_world", 0.0), 6),
-                        "width_world_inside": round(width_measure.get("inside_world", 0.0), 6),
-                        "width_world_outside": round(width_measure.get("outside_world", 0.0), 6),
-                        "width_px_total": round(width_measure.get("total_px", 0.0), 6),
-                        "height_world_total": round(height_measure.get("total_world", 0.0), 6),
-                        "height_world_inside": round(height_measure.get("inside_world", 0.0), 6),
-                        "height_world_outside": round(height_measure.get("outside_world", 0.0), 6),
-                        "height_px_total": round(height_measure.get("total_px", 0.0), 6),
-                        "width_chunks": width_measure.get("chunks", []),
-                        "height_chunks": height_measure.get("chunks", []),
-                    }
-                    width_world_total = width_measure.get("total_world", 0.0)
-                    height_world_total = height_measure.get("total_world", 0.0)
-                    if width_world_total > 0.0 and height_world_total > 0.0:
-                        bounding_info["area_world"] = round(width_world_total * height_world_total, 6)
-
-            if bounding_info is not None:
-                entry["alligator_bounding_box_world"] = bounding_info
-                entry["alligator_bounding_box_area_world"] = bounding_info.get("area_world")
-
-                if overlay_axis is not None:
-                    for chunk in bounding_info.get("width_chunks", []) + bounding_info.get("height_chunks", []):
-                        seg_xy = chunk.get("segment_xy") or []
-                        if not (isinstance(seg_xy, list) and len(seg_xy) == 2):
-                            continue
-                        p_start = tuple(float(v) for v in seg_xy[0])
-                        p_end = tuple(float(v) for v in seg_xy[1])
-                        length_world = float(chunk.get("length_world", 0.0))
-                        inside_flag = bool(chunk.get("inside_paper", False))
-                        _draw_axis_overlay(
-                            overlay_axis,
-                            p_start,
-                            p_end,
-                            length_world,
-                            inside_flag,
-                            label_count_axis,
-                        )
-                        label_count_axis += 1
-
-            if polygon_area_info and polygon_area_info.get("area_world") is not None:
-                entry["alligator_polygon_area_world"] = polygon_area_info.get("area_world")
-                entry["alligator_polygon_area_world_details"] = polygon_area_info
-
-            strips = poly.get("strip_profiles") or []
-            world_strips: List[Dict[str, Any]] = []
-            for strip in strips:
-                segs = strip.get("segments_xy") or ([strip.get("segment_xy")] if strip.get("segment_xy") else [])
-                for seg in segs:
-                    if not (isinstance(seg, list) and len(seg) == 2):
-                        continue
-                    try:
-                        pL = (float(seg[0][0]), float(seg[0][1]))
-                        pR = (float(seg[1][0]), float(seg[1][1]))
-                    except Exception:
-                        continue
-
-                    if isinstance(strip.get("center_xy"), (list, tuple)) and len(strip["center_xy"]) == 2:
-                        cx = float(strip["center_xy"][0])
-                        cy = float(strip["center_xy"][1])
-                    else:
-                        cx = 0.5 * (pL[0] + pR[0])
-                        cy = 0.5 * (pL[1] + pR[1])
-                    paper_sel, dist_px = _nearest_paper(papers, (cx, cy))
-                    if paper_sel is None:
-                        continue
-
-                    seg_world = _segment_to_world(paper_sel, [pL, pR])
-                    if seg_world is None:
-                        continue
-
-                    wL, wR = seg_world
-                    width_world = float(np.linalg.norm(wR - wL))
-                    track_widths.append(width_world)
-                    segments_mapped += 1
-
-                    sample_points = [pL, pR, (cx, cy)]
-                    inside = _points_inside_paper(paper_sel, sample_points)
-                    if inside:
-                        track_widths_inside.append(width_world)
-                        all_track_widths_inside.append(width_world)
-                    else:
-                        track_widths_outside.append(width_world)
-                        all_track_widths_outside.append(width_world)
-
-                    world_entry = {
-                        "segment_world": [wL.round(6).tolist(), wR.round(6).tolist()],
-                        "width_world": round(width_world, 6),
-                        "width_px": strip.get("width_px"),
-                        "segment_xy": [[pL[0], pL[1]], [pR[0], pR[1]]],
-                        "center_xy_orig": strip.get("center_xy"),
-                        "threshold": strip.get("threshold"),
-                        "paper_index": paper_sel.index,
-                        "paper_frame_id": paper_sel.frame_id,
-                        "paper_pixel_centroid": list(paper_sel.pixel_centroid),
-                        "distance_to_paper_px": round(float(dist_px), 3),
-                        "inside_paper": inside,
-                        "pixel_corners": (
-                            paper_sel.pixel_corners.tolist() if paper_sel.pixel_corners is not None else None
-                        ),
-                    }
-                    world_strips.append(world_entry)
-
-                    if overlay_all is not None:
-                        _draw_strip_overlay(overlay_all, pL, pR, width_world, inside, label_count_all)
-                        label_count_all += 1
-                        if inside and overlay_inside is not None:
-                            _draw_strip_overlay(
-                                overlay_inside,
-                                pL,
-                                pR,
-                                width_world,
-                                inside,
-                                label_count_inside,
-                            )
-                            label_count_inside += 1
-                        if not inside and overlay_outside is not None:
-                            _draw_strip_overlay(
-                                overlay_outside,
-                                pL,
-                                pR,
-                                width_world,
-                                inside,
-                                label_count_outside,
-                            )
-                            label_count_outside += 1
-
-            entry["strip_profiles_world"] = world_strips
-            out_polys.append(entry)
-
-        if not out_polys:
-            continue
-
-        all_track_widths.extend(track_widths)
-        track_hist = _histogram(track_widths)
-        track_hist_inside = _histogram(track_widths_inside)
-        track_hist_outside = _histogram(track_widths_outside)
-
-        track_summary = _width_summary(track_widths)
-        if track_summary is not None:
-            for key, value in track_summary.items():
-                track_summary[key] = round(float(value), 6)
-
-        hist_paths: Dict[str, Optional[str]] = {}
-        if track_hist is not None:
-            hist_path_all = os.path.join(
-                hist_dir, f"crack_{int(track_id):06d}_widths_all.png"
-            )
-            if _write_histogram_image(
-                track_widths,
-                hist_path_all,
-                f"crack_{int(track_id):06d} widths (all)",
-                units,
-                hist=track_hist,
-            ):
-                track_hist["image_path"] = hist_path_all
-                histograms_written += 1
-                hist_paths["all"] = hist_path_all
-        if track_hist_inside is not None:
-            hist_path_in = os.path.join(
-                hist_dir, f"crack_{int(track_id):06d}_widths_inside.png"
-            )
-            if _write_histogram_image(
-                track_widths_inside,
-                hist_path_in,
-                f"crack_{int(track_id):06d} widths (inside)",
-                units,
-                color=(40, 160, 40),
-                hist=track_hist_inside,
-            ):
-                track_hist_inside["image_path"] = hist_path_in
-                histograms_written += 1
-                hist_paths["inside"] = hist_path_in
-        if track_hist_outside is not None:
-            hist_path_out = os.path.join(
-                hist_dir, f"crack_{int(track_id):06d}_widths_outside.png"
-            )
-            if _write_histogram_image(
-                track_widths_outside,
-                hist_path_out,
-                f"crack_{int(track_id):06d} widths (outside)",
-                units,
-                color=(40, 40, 220),
-                hist=track_hist_outside,
-            ):
-                track_hist_outside["image_path"] = hist_path_out
-                histograms_written += 1
-                hist_paths["outside"] = hist_path_out
-
-        overlay_paths: Dict[str, Optional[str]] = {"all": None, "inside": None, "outside": None, "axis": None}
-        if overlay_all is not None:
-            overlay_path_all = os.path.join(
-                overlays_dir, f"crack_{int(track_id):06d}_frame_{int(frame_id):06d}.png"
-            )
-            try:
-                cv2.imwrite(overlay_path_all, overlay_all)
-                overlays_written += 1
-                overlay_paths["all"] = overlay_path_all
-            except Exception:
-                pass
-        if overlay_inside is not None and label_count_inside > 0:
-            overlay_path_in = os.path.join(
-                overlays_dir, f"crack_{int(track_id):06d}_frame_{int(frame_id):06d}_inside.png"
-            )
-            try:
-                cv2.imwrite(overlay_path_in, overlay_inside)
-                overlays_written += 1
-                overlay_paths["inside"] = overlay_path_in
-            except Exception:
-                pass
-        if overlay_outside is not None and label_count_outside > 0:
-            overlay_path_out = os.path.join(
-                overlays_dir, f"crack_{int(track_id):06d}_frame_{int(frame_id):06d}_outside.png"
-            )
-            try:
-                cv2.imwrite(overlay_path_out, overlay_outside)
-                overlays_written += 1
-                overlay_paths["outside"] = overlay_path_out
-            except Exception:
-                pass
-        if overlay_axis is not None and label_count_axis > 0:
-            overlay_path_axis = os.path.join(
-                overlays_dir, f"crack_{int(track_id):06d}_frame_{int(frame_id):06d}_axis.png"
-            )
-            try:
-                cv2.imwrite(overlay_path_axis, overlay_axis)
-                overlays_written += 1
-                overlay_paths["axis"] = overlay_path_axis
-            except Exception:
-                pass
-
-        out_doc = {
-            "track_id": track_id,
-            "frame_id": frame_id,
-            "units": units,
-            "polygons": out_polys,
-            "width_histogram_world": track_hist,
-            "width_histogram_world_inside": track_hist_inside,
-            "width_histogram_world_outside": track_hist_outside,
-            "width_summary_track_world": track_summary,
-            "undistortion": {"used": False, "expects_undistorted": False, "profile_tag": None},
-            "mapping": {"mode": "per_paper"},
-            "overlays": overlay_paths,
-            "histograms": hist_paths,
+        summary = {
+            "tracks_processed": 0,
+            "strips_measured": 0,
+            "output_dir": output_dir,
         }
 
-        out_path = os.path.join(output_dir, f"crack_{int(track_id):06d}_widths.json")
-        save_json(out_doc, out_path)
-        tracks_processed += 1
+        if not os.path.exists(phase8_dir):
+            logger.warning("[Phase9] Classification directory missing: %s", phase8_dir)
+            return summary | {"status": "no_phase8"}
 
-    overall_hist = _histogram(all_track_widths)
-    overall_hist_inside = _histogram(all_track_widths_inside)
-    overall_hist_outside = _histogram(all_track_widths_outside)
-    overall_hist_images: Dict[str, Optional[str]] = {}
+        papers_path = os.path.join(papers_dir, "papers.json")
+        if not os.path.exists(papers_path):
+            logger.warning("[Phase9] Papers metadata missing: %s", papers_path)
+            return summary | {"status": "no_papers"}
 
-    if overall_hist is not None:
-        overall_path_all = os.path.join(hist_dir, "overall_widths_all.png")
-        if _write_histogram_image(
-            all_track_widths,
-            overall_path_all,
-            "All strips widths (all)",
-            units,
-            hist=overall_hist,
-        ):
-            overall_hist["image_path"] = overall_path_all
-            histograms_written += 1
-            overall_hist_images["all"] = overall_path_all
-    if overall_hist_inside is not None:
-        overall_path_in = os.path.join(hist_dir, "overall_widths_inside.png")
-        if _write_histogram_image(
-            all_track_widths_inside,
-            overall_path_in,
-            "All strips widths (inside)",
-            units,
-            color=(40, 160, 40),
-            hist=overall_hist_inside,
-        ):
-            overall_hist_inside["image_path"] = overall_path_in
-            histograms_written += 1
-            overall_hist_images["inside"] = overall_path_in
-    if overall_hist_outside is not None:
-        overall_path_out = os.path.join(hist_dir, "overall_widths_outside.png")
-        if _write_histogram_image(
-            all_track_widths_outside,
-            overall_path_out,
-            "All strips widths (outside)",
-            units,
-            color=(40, 40, 220),
-            hist=overall_hist_outside,
-        ):
-            overall_hist_outside["image_path"] = overall_path_out
-            histograms_written += 1
-            overall_hist_images["outside"] = overall_path_out
+        try:
+            papers_data = load_json(papers_path)
+        except Exception as exc:
+            logger.error("[Phase9] Failed to load papers.json: %s", exc)
+            return summary | {"status": "papers_load_error"}
 
-    result = {
-        "tracks_processed": tracks_processed,
-        "segments_mapped": segments_mapped,
-        "units": units,
-        "output_dir": output_dir,
-        "overlays_written": overlays_written,
-        "histograms_written": histograms_written,
-        "status": "ok" if tracks_processed > 0 else "no_tracks",
-        "overall_histogram_world": overall_hist,
-        "overall_histogram_world_inside": overall_hist_inside,
-        "overall_histogram_world_outside": overall_hist_outside,
-        "overall_histogram_images": overall_hist_images,
-    }
-    return result
+        papers = _parse_papers_metadata(papers_data)
+        if not papers:
+            logger.warning("[Phase9] No valid papers parsed from metadata")
+            return summary | {"status": "no_valid_papers"}
+
+        tracker.record()
+
+        classification_files = sorted([
+            f for f in os.listdir(phase8_dir)
+            if f.startswith("crack_") and f.endswith("_best_classification.json")
+        ])
+
+        for idx, fname in enumerate(classification_files, 1):
+            track_path = os.path.join(phase8_dir, fname)
+            try:
+                with open(track_path, "r") as f:
+                    track_data = json.load(f)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("[Phase9] Failed to load classification %s: %s", fname, exc)
+                continue
+
+            measurement = _measure_track_strips(track_data, papers, frames_dir, output_dir)
+            if measurement is None:
+                continue
+
+            summary["tracks_processed"] += 1
+            summary["strips_measured"] += measurement.get("strips_measured", 0)
+
+            out_name = fname.replace("_best_classification.json", "_measurements.json")
+            save_json(measurement, os.path.join(output_dir, out_name))
+
+            if idx % 10 == 0:
+                tracker.record()
+
+        tracker.record()
+        return summary | {"status": "completed"}

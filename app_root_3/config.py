@@ -4,7 +4,7 @@ Global constants and configuration for CivicScan pipeline.
 
 TILE_SIZE = 1024
 TILE_OVERLAP = 0.5               # 50%
-YOLO_CONF = 0.5
+YOLO_CONF = 0.25
 NEAR_TOL_FRAC = 0.01             # 1% of min(H, W)
 DISCARD_TOP_FRAC = 0.40          # top 40% of image
 MIN_AREA_FRAC_LARGEST = 0.10     # 10% of largest polygon per-frame
@@ -26,22 +26,26 @@ ALLOW_GAP_FRAMES = 0             # strict pairwise chaining per spec
 PHASE0_WRITE_BATCH_SIZE = 64    # Frames to buffer before parallel write (~200MB RAM) - INCREASED for g4dn.2xlarge
 
 # Phase 1: YOLO Inference (GPU Batch Inference)
-PHASE1_FRAME_BATCH_SIZE = 8     # Frames loaded simultaneously (~192MB RAM) - INCREASED for g4dn.2xlarge
-PHASE1_TILE_BATCH_SIZE = 32     # Tiles processed through GPU per batch - INCREASED for T4 16GB VRAM
+PHASE1_FRAME_BATCH_SIZE = 32    # Frames loaded simultaneously (~384MB RAM) - INCREASED for better throughput
+PHASE1_TILE_BATCH_SIZE = 192     # Tiles processed through GPU per batch - INCREASED to 96 (3x) for 16GB GPU
 PHASE1_AUTO_BATCH_SIZE = True   # Automatically adjust batch size based on GPU memory
 
 # Phase 2: Polygon Cleanup (CPU Parallel Processing)
-PHASE2_NUM_WORKERS = None       # Number of parallel workers (None = CPU count - 2)
+PHASE2_NUM_WORKERS = None       # Number of parallel workers (None = CPU count - 1 for dedicated instance)
 PHASE2_MAX_WORKERS = 8          # Maximum workers (8 vCPUs on g4dn.2xlarge) - UPDATED for instance
 
 # Phase 3a: Feature Extraction (SuperPoint GPU Batching)
 PHASE3A_DETECTOR_AUTO = True         # Auto-select SuperPoint (GPU) or SIFT (CPU)
 PHASE3A_FRAME_BATCH_SIZE = 6        # Frames in memory simultaneously (SuperPoint can handle larger batches) - tuned for g4dn.2xlarge
-PHASE3A_SUPERPOINT_MAX_BATCH = 2     # Max images per SuperPoint forward pass - tuned for 4K on 16GB GPUs
+PHASE3A_SUPERPOINT_MAX_BATCH = 4     # Max images per SuperPoint forward pass - tuned for 4K on 16GB GPUs
 PHASE3A_SUPERPOINT_MAX_KEYPOINTS = {
-    1.0: 7000,
-    0.75: 6500,
-    0.5: 5000,
+    1.0: 30000,
+    0.75: 30000,
+    0.6: 30000,
+    0.5: 20000,
+    0.4: 30000,
+    0.35: 20000,
+    0.25: 17000,
     "default": 10000,
 }  # Per-scale SuperPoint caps to keep batch padding bounded
 PHASE3A_FORCE_DETECTOR = None        # Override detector: "SUPERPOINT", "SIFT", or None (auto)
@@ -79,11 +83,6 @@ FILTER_VARIANTS = [
     ("sharpening", "medium", {"alpha": 0.8}),
     ("sharpening", "strong", {"alpha": 1.5}),
 
-    # CLAHE filter variants (contrast and tile size)
-    ("clahe", "conservative", {"clip_limit": 2.0, "tile_grid_size": (4, 4)}),
-    ("clahe", "balanced", {"clip_limit": 3.0, "tile_grid_size": (8, 8)}),
-    ("clahe", "aggressive", {"clip_limit": 5.0, "tile_grid_size": (16, 16)}),
-
     # Black-hat filter variants (kernel size for different crack widths)
     ("blackhat", "thin", {"kernel_size": (3, 15)}),     # Thin cracks
     ("blackhat", "medium", {"kernel_size": (5, 20)}),   # Standard cracks
@@ -106,6 +105,18 @@ FILTER_VARIANTS = [
     # White top-hat filter variants (bright linear feature detection)
     ("tophat", "small", {"kernel_size": (3, 9)}),      # Small bright features
     ("tophat", "large", {"kernel_size": (7, 21)}),     # Large bright features
+
+    # CUDA-accelerated base filters (fast GPU-friendly primitives)
+    ("gaussian", "soft", {"ksize": (3, 3), "sigma": 0.0}),             # Mild denoising
+    ("gaussian", "medium", {"ksize": (5, 5), "sigma": 1.2}),           # Balanced denoising
+    ("gaussian", "strong", {"ksize": (9, 9), "sigma": 2.0}),           # Aggressive smoothing
+    ("sobel", "x", {"dx": 1, "dy": 0, "ksize": 3}),                    # Horizontal gradients
+    ("sobel", "y", {"dx": 0, "dy": 1, "ksize": 3}),                    # Vertical gradients
+    ("laplacian", "default", {"ksize": 3}),                            # Second derivative emphasis
+    ("scharr", "x", {"dx": 1, "dy": 0}),                               # High-precision horizontal
+    ("scharr", "y", {"dx": 0, "dy": 1}),                               # High-precision vertical
+    ("median", "denoise", {"ksize": 3}),                               # Salt-and-pepper cleanup
+    ("median", "strong", {"ksize": 5}),                                # Stronger median denoise
 ]
 
 # Backward compatibility - keep original FILTER_TYPES for any legacy code

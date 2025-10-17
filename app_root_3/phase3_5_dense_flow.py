@@ -7,7 +7,8 @@ import os
 from typing import List, Dict, Any, Tuple, Optional
 import logging
 import math
-from scipy.spatial.distance import cdist
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from scipy.spatial import cKDTree
 
 from config import (
     DENSE_FLOW_PATCH_SIZE_FRAC, DENSE_FLOW_OVERLAP_FRAC,
@@ -17,7 +18,8 @@ from config import (
     REGIONAL_DISTANT_WEIGHT, REGIONAL_MIN_PATCHES
 )
 from schemas import load_json, save_json
-from utils import get_scale_relative_value, draw_keypoint_overlay
+from utils import get_scale_relative_value, draw_keypoint_overlay, should_save_debug_outputs
+from resource_monitor import PhaseResourceTracker
 
 logger = logging.getLogger(__name__)
 
@@ -263,21 +265,58 @@ class DenseOpticalFlowEstimator:
         if not np.any(invalid_mask):
             return flow_field
 
-        # Get coordinates of valid and invalid pixels
+        # Collect coordinates of valid and invalid pixels
         valid_coords = np.column_stack(np.where(valid_mask))
-        invalid_coords = np.column_stack(np.where(invalid_mask))
-
-        if len(valid_coords) == 0:
+        if valid_coords.size == 0:
             return flow_field
 
-        # Find nearest valid pixel for each invalid pixel
-        distances = cdist(invalid_coords, valid_coords)
-        nearest_indices = np.argmin(distances, axis=1)
+        invalid_coords = np.column_stack(np.where(invalid_mask))
+        if invalid_coords.size == 0:
+            return flow_field
 
-        # Copy flow from nearest valid pixels
-        for i, (y, x) in enumerate(invalid_coords):
-            nearest_y, nearest_x = valid_coords[nearest_indices[i]]
-            flow_field[y, x] = flow_field[nearest_y, nearest_x]
+        # Guard against pathological ROIs that would explode memory/time
+        max_query_points = 500_000  # ~500k coords keeps memory bounded
+        max_pairwise_cost = 50_000_000  # soft cap on invalid*valid combinations
+        pairwise_cost = len(valid_coords) * len(invalid_coords)
+        max_valid_points = 250_000
+        if (
+            pairwise_cost > max_pairwise_cost or
+            len(invalid_coords) > max_query_points or
+            len(valid_coords) > max_valid_points
+        ):
+            logger.info(
+                "[Phase3.5][FLOW] Skipping gap fill due to ROI size - valid:%d invalid:%d cost:%d",
+                len(valid_coords),
+                len(invalid_coords),
+                pairwise_cost,
+            )
+            return flow_field
+
+        try:
+            # Build KD-tree once over valid pixels
+            tree = cKDTree(valid_coords)
+
+            # Query invalid pixels in manageable batches
+            batch_size = 75_000
+            for start in range(0, len(invalid_coords), batch_size):
+                chunk = invalid_coords[start:start + batch_size]
+                # workers=-1 lets scipy parallelize if available; fallback to default otherwise
+                _, nearest_idx = tree.query(chunk, k=1, workers=-1)
+                nearest_coords = valid_coords[nearest_idx]
+                flow_field[chunk[:, 0], chunk[:, 1]] = flow_field[nearest_coords[:, 0], nearest_coords[:, 1]]
+        except MemoryError:
+            logger.warning(
+                "[Phase3.5][FLOW] MemoryError during gap fill (valid:%d invalid:%d); leaving ROI sparse",
+                len(valid_coords),
+                len(invalid_coords),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[Phase3.5][FLOW] Failed gap fill via KD-tree (valid:%d invalid:%d): %s",
+                len(valid_coords),
+                len(invalid_coords),
+                exc,
+            )
 
         return flow_field
 
@@ -730,30 +769,54 @@ def process_frame_pair_dense_flow(frame_a_id: int, frame_b_id: int,
     image_size = pair_data['image_size']
     image_shape = (image_size['height'], image_size['width'])
 
-    # Load frame images for visualization
-    frame_a_path = os.path.join(frames_dir, f"frame_{frame_a_id:06d}.png")
-    frame_a_image = cv2.imread(frame_a_path)
+    save_debug = should_save_debug_outputs()
+    frame_a_image = None
+    if save_debug:
+        frame_a_path = os.path.join(frames_dir, f"frame_{frame_a_id:06d}.png")
+        frame_a_image = cv2.imread(frame_a_path)
+        if frame_a_image is None:
+            logger.error(f"Could not load frame image for visualization: {frame_a_path}")
+            save_debug = False
 
-    if frame_a_image is None:
-        logger.error(f"Could not load frame image: {frame_a_path}")
-        return
-
-    # Estimate dense flow
+    # Estimate sparse flow (with patches)
     estimator = DenseOpticalFlowEstimator()
-    dense_flow, patches_data = estimator.estimate_dense_flow(matches, image_shape)
+    sparse_flow, patches_data = estimator.estimate_dense_flow(matches, image_shape)
 
-    # Save dense flow as numpy array
+    # Densify the sparse flow for Phase 5 consumption
+    valid_mask = np.any(sparse_flow != 0, axis=2)
+    dense_flow = estimator.fill_flow_gaps(sparse_flow, valid_mask)
+
+    # Save DENSE flow to disk (Phase 5 will load this)
     flow_file = os.path.join(output_dir, f"flow_{frame_a_id:06d}_{frame_b_id:06d}.npy")
     np.save(flow_file, dense_flow)
 
-    # Create and save visualization
-    if patches_data:
-        vis_image = estimator.create_flow_visualization(frame_a_image, patches_data, dense_flow)
+    # Create and save visualization using SPARSE flow (shows patches clearly)
+    if patches_data and save_debug and frame_a_image is not None:
+        vis_image = estimator.create_flow_visualization(frame_a_image, patches_data, sparse_flow)
         vis_file = os.path.join(output_dir, f"flow_{frame_a_id:06d}_{frame_b_id:06d}_vis.png")
         cv2.imwrite(vis_file, vis_image)
         logger.info(f"Dense flow visualization saved: {vis_file}")
 
-    logger.info(f"Dense flow saved: {flow_file} (shape: {dense_flow.shape})")
+    logger.info(f"Dense flow saved (densified): {flow_file} (shape: {dense_flow.shape})")
+
+
+def _process_dense_flow_pair_task(payload: Tuple[int, int, str, str]) -> Tuple[int, int]:
+    """Run dense flow generation for a pair inside a worker."""
+    frame_a_id, frame_b_id, keypoints_dir, output_dir = payload
+
+    try:
+        cv2.setNumThreads(1)
+    except Exception:  # noqa: BLE001
+        pass
+
+    process_frame_pair_dense_flow(
+        frame_a_id,
+        frame_b_id,
+        keypoints_dir=keypoints_dir,
+        output_dir=output_dir,
+    )
+
+    return frame_a_id, frame_b_id
 
 
 def process_all_frames_dense_flow(keypoints_dir: str = "keypoint_traces",
@@ -768,65 +831,103 @@ def process_all_frames_dense_flow(keypoints_dir: str = "keypoint_traces",
     Returns:
         Summary statistics
     """
-    pairs_dir = os.path.join(keypoints_dir, "pairs")
-    if not os.path.exists(pairs_dir):
-        raise FileNotFoundError(f"Keypoint pairs directory not found: {pairs_dir}")
+    with PhaseResourceTracker("phase3_5", logger) as tracker:
+        pairs_dir = os.path.join(keypoints_dir, "pairs")
+        if not os.path.exists(pairs_dir):
+            raise FileNotFoundError(f"Keypoint pairs directory not found: {pairs_dir}")
 
-    # Get all pair files - handle multiple naming conventions
-    pair_files = []
-    for filename in os.listdir(pairs_dir):
-        if filename.endswith(".json"):
-            # Handle both "pair_XXXXXX_YYYYYY.json" and "XXXXXX_YYYYYY.json" formats
-            name_without_ext = filename[:-5]  # Remove ".json"
+        # Get all pair files - handle multiple naming conventions
+        pair_files = []
+        for filename in os.listdir(pairs_dir):
+            if filename.endswith(".json"):
+                # Handle both "pair_XXXXXX_YYYYYY.json" and "XXXXXX_YYYYYY.json" formats
+                name_without_ext = filename[:-5]  # Remove ".json"
 
-            # Try "pair_" prefix format first
-            if name_without_ext.startswith("pair_"):
-                parts = name_without_ext[5:].split("_")  # Remove "pair_" prefix
-            else:
-                # Try direct format
-                parts = name_without_ext.split("_")
+                # Try "pair_" prefix format first
+                if name_without_ext.startswith("pair_"):
+                    parts = name_without_ext[5:].split("_")  # Remove "pair_" prefix
+                else:
+                    # Try direct format
+                    parts = name_without_ext.split("_")
 
-            # Extract frame numbers - should be exactly 2 parts
-            if len(parts) == 2:
+                # Extract frame numbers - should be exactly 2 parts
+                if len(parts) == 2:
+                    try:
+                        frame_a = int(parts[0])
+                        frame_b = int(parts[1])
+                        pair_files.append((frame_a, frame_b))
+                    except ValueError:
+                        # Skip files that don't match frame number pattern
+                        continue
+
+        pair_files.sort()
+
+        if not pair_files:
+            raise ValueError(f"No pair files found in {pairs_dir}")
+
+        logger.info(f"Processing dense flow for {len(pair_files)} frame pairs")
+        tracker.record()
+
+        processed_pairs = 0
+        total_pairs = len(pair_files)
+
+        pair_payloads: List[Tuple[int, int, str, str]] = [
+            (frame_a, frame_b, keypoints_dir, output_dir)
+            for frame_a, frame_b in pair_files
+        ]
+
+        env_workers = os.environ.get("CIVICSCAN_PHASE3_5_WORKERS")
+        if env_workers:
+            try:
+                requested_workers = int(env_workers)
+            except ValueError:
+                requested_workers = 0
+            max_workers = max(1, requested_workers)
+        else:
+            cpu_default = max(1, (os.cpu_count() or 1) - 1)
+            max_workers = cpu_default
+
+        max_workers = min(max_workers, total_pairs) if total_pairs else 1
+
+        if max_workers <= 1:
+            for payload in pair_payloads:
+                frame_a, frame_b = payload[0], payload[1]
                 try:
-                    frame_a = int(parts[0])
-                    frame_b = int(parts[1])
-                    pair_files.append((frame_a, frame_b))
-                except ValueError:
-                    # Skip files that don't match frame number pattern
+                    _process_dense_flow_pair_task(payload)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(f"Error processing frame pair {frame_a}-{frame_b}: {exc}")
                     continue
 
-    pair_files.sort()
+                processed_pairs += 1
+                if processed_pairs % 10 == 0:
+                    logger.info(f"Processed {processed_pairs}/{total_pairs} frame pairs")
+                    tracker.record()
+        else:
+            logger.info(f"Using {max_workers} worker processes for Phase 3.5")
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                future_to_pair = {
+                    executor.submit(_process_dense_flow_pair_task, payload): (payload[0], payload[1])
+                    for payload in pair_payloads
+                }
 
-    if not pair_files:
-        raise ValueError(f"No pair files found in {pairs_dir}")
+                for future in as_completed(future_to_pair):
+                    frame_a, frame_b = future_to_pair[future]
+                    try:
+                        future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error(f"Error processing frame pair {frame_a}-{frame_b}: {exc}")
+                        continue
 
-    logger.info(f"Processing dense flow for {len(pair_files)} frame pairs")
+                    processed_pairs += 1
+                    if processed_pairs % 10 == 0:
+                        logger.info(f"Processed {processed_pairs}/{total_pairs} frame pairs")
+                        tracker.record()
 
-    processed_pairs = 0
-    total_pairs = len(pair_files)
+        summary = {
+            "processed_pairs": processed_pairs,
+            "total_pairs": total_pairs,
+            "success_rate": processed_pairs / max(total_pairs, 1)
+        }
 
-    # Process each pair
-    for frame_a, frame_b in pair_files:
-        try:
-            process_frame_pair_dense_flow(frame_a, frame_b,
-                                        keypoints_dir=keypoints_dir,
-                                        output_dir=output_dir)
-            processed_pairs += 1
-
-            if processed_pairs % 10 == 0:
-                logger.info(f"Processed {processed_pairs}/{total_pairs} frame pairs")
-
-        except Exception as e:
-            logger.error(f"Error processing frame pair {frame_a}-{frame_b}: {e}")
-            continue
-
-    # Return summary
-    summary = {
-        "processed_pairs": processed_pairs,
-        "total_pairs": total_pairs,
-        "success_rate": processed_pairs / max(total_pairs, 1)
-    }
-
-    logger.info(f"Phase 3.5 complete: {summary}")
-    return summary
+        logger.info(f"Phase 3.5 complete: {summary}")
+        return summary

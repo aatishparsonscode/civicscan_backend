@@ -22,8 +22,9 @@ from schemas import (
 from utils import (
     rasterize_polygon, thin_bridge_clean, connected_components, get_morphological_kernel,
     mask_to_polygon_area, merge_touching_polygons, fully_within_top_fraction,
-    bbox_of_polygon, draw_polygon_overlay, generate_uuid
+    bbox_of_polygon, draw_polygon_overlay, generate_uuid, should_save_debug_outputs
 )
+from resource_monitor import PhaseResourceTracker
 
 logger = logging.getLogger(__name__)
 
@@ -251,24 +252,25 @@ def process_frame_cleanup(frame_id: int, raw_detections_dir: str = "raw_detectio
     cleaned_json_path = os.path.join(output_dir, f"frame_{frame_id:06d}.json")
     save_json(cleaned_frame, cleaned_json_path)
 
-    # Create overlay image
-    frame_image_path = os.path.join("video_frames", f"frame_{frame_id:06d}.png")
-    if os.path.exists(frame_image_path):
-        image = cv2.imread(frame_image_path)
-        if image is not None:
-            # Convert detections to format expected by draw_polygon_overlay
-            polygon_data = []
-            for det in cleaned_detections:
-                polygon_data.append({
-                    'id': det.id,
-                    'polygon': det.polygon,
-                    'score': det.score,
-                    'class': getattr(det, 'class_name', 'unknown')
-                })
+    save_debug = should_save_debug_outputs()
 
-            overlay_image = draw_polygon_overlay(image, polygon_data)
-            overlay_path = os.path.join(output_dir, f"frame_{frame_id:06d}_overlay.png")
-            cv2.imwrite(overlay_path, overlay_image)
+    if save_debug:
+        frame_image_path = os.path.join("video_frames", f"frame_{frame_id:06d}.png")
+        if os.path.exists(frame_image_path):
+            image = cv2.imread(frame_image_path)
+            if image is not None:
+                polygon_data = []
+                for det in cleaned_detections:
+                    polygon_data.append({
+                        'id': det.id,
+                        'polygon': det.polygon,
+                        'score': det.score,
+                        'class': getattr(det, 'class_name', 'unknown')
+                    })
+
+                overlay_image = draw_polygon_overlay(image, polygon_data)
+                overlay_path = os.path.join(output_dir, f"frame_{frame_id:06d}_overlay.png")
+                cv2.imwrite(overlay_path, overlay_image)
 
     logger.info(f"Processed frame {frame_id}: {len(cleaned_detections)} cleaned, {len(discarded_detections)} discarded")
     return len(cleaned_detections), len(discarded_detections)
@@ -309,80 +311,83 @@ def process_all_frames_cleanup(raw_detections_dir: str = "raw_detections",
     Returns:
         Summary statistics
     """
-    # Get all raw detection files
-    if not os.path.exists(raw_detections_dir):
-        raise FileNotFoundError(f"Raw detections directory not found: {raw_detections_dir}")
+    with PhaseResourceTracker("phase2", logger) as tracker:
+        # Get all raw detection files
+        if not os.path.exists(raw_detections_dir):
+            raise FileNotFoundError(f"Raw detections directory not found: {raw_detections_dir}")
 
-    json_files = []
-    for filename in os.listdir(raw_detections_dir):
-        if filename.startswith("frame_") and filename.endswith(".json"):
-            # Extract frame number
-            frame_num_str = filename[6:-5]  # Remove "frame_" and ".json"
-            try:
-                frame_id = int(frame_num_str)
-                json_files.append(frame_id)
-            except ValueError:
-                continue
+        json_files = []
+        for filename in os.listdir(raw_detections_dir):
+            if filename.startswith("frame_") and filename.endswith(".json"):
+                # Extract frame number
+                frame_num_str = filename[6:-5]  # Remove "frame_" and ".json"
+                try:
+                    frame_id = int(frame_num_str)
+                    json_files.append(frame_id)
+                except ValueError:
+                    continue
 
-    json_files.sort()
+        json_files.sort()
 
-    if not json_files:
-        raise ValueError(f"No frame JSON files found in {raw_detections_dir}")
+        if not json_files:
+            raise ValueError(f"No frame JSON files found in {raw_detections_dir}")
 
-    # Determine number of workers
-    if num_workers is None:
-        num_workers = PHASE2_NUM_WORKERS
+        # Determine number of workers
+        if num_workers is None:
+            num_workers = PHASE2_NUM_WORKERS
 
-    if num_workers is None:
-        # Auto-detect: use all CPUs minus 2 (leave some for system)
-        cpu_count = mp.cpu_count()
-        num_workers = max(1, min(cpu_count - 2, PHASE2_MAX_WORKERS))
-    else:
-        num_workers = min(num_workers, PHASE2_MAX_WORKERS)
+        if num_workers is None:
+            # Auto-detect: use all CPUs minus 1 (dedicated instance optimization)
+            cpu_count = mp.cpu_count()
+            num_workers = max(1, min(cpu_count - 1, PHASE2_MAX_WORKERS))
+        else:
+            num_workers = min(num_workers, PHASE2_MAX_WORKERS)
 
-    logger.info(f"Phase 2 [CPU]: Processing cleanup for {len(json_files)} frames with {num_workers} parallel workers")
+        logger.info(f"Phase 2 [CPU]: Processing cleanup for {len(json_files)} frames with {num_workers} parallel workers")
 
-    total_cleaned = 0
-    total_discarded = 0
-    processed_frames = 0
+        total_cleaned = 0
+        total_discarded = 0
+        processed_frames = 0
 
-    # Prepare worker arguments
-    worker_args = [(frame_id, raw_detections_dir, output_dir) for frame_id in json_files]
+        # Prepare worker arguments
+        worker_args = [(frame_id, raw_detections_dir, output_dir) for frame_id in json_files]
 
-    # Process frames in parallel
-    with ProcessPoolExecutor(max_workers=num_workers) as executor:
-        # Submit all tasks
-        future_to_frame = {
-            executor.submit(_process_frame_worker, args): args[0]
-            for args in worker_args
+        # Process frames in parallel
+        with ProcessPoolExecutor(max_workers=num_workers) as executor:
+            # Submit all tasks
+            future_to_frame = {
+                executor.submit(_process_frame_worker, args): args[0]
+                for args in worker_args
+            }
+
+            # Collect results as they complete
+            for future in as_completed(future_to_frame):
+                frame_id = future_to_frame[future]
+                try:
+                    _, cleaned_count, discarded_count = future.result()
+                    total_cleaned += cleaned_count
+                    total_discarded += discarded_count
+                    processed_frames += 1
+
+                    # Record resources periodically
+                    if processed_frames % 10 == 0:
+                        tracker.record()
+                        logger.info(f"Processed {processed_frames}/{len(json_files)} frames")
+
+                except Exception as e:
+                    logger.error(f"Error collecting result for frame {frame_id}: {e}")
+                    continue
+
+        # Return summary
+        summary = {
+            "processed_frames": processed_frames,
+            "total_frames": len(json_files),
+            "total_cleaned_detections": total_cleaned,
+            "total_discarded_detections": total_discarded,
+            "avg_cleaned_per_frame": total_cleaned / max(processed_frames, 1),
+            "discard_rate": total_discarded / max(total_cleaned + total_discarded, 1),
+            "num_workers": num_workers
         }
 
-        # Collect results as they complete
-        for future in as_completed(future_to_frame):
-            frame_id = future_to_frame[future]
-            try:
-                _, cleaned_count, discarded_count = future.result()
-                total_cleaned += cleaned_count
-                total_discarded += discarded_count
-                processed_frames += 1
-
-                if processed_frames % 10 == 0:
-                    logger.info(f"Processed {processed_frames}/{len(json_files)} frames")
-
-            except Exception as e:
-                logger.error(f"Error collecting result for frame {frame_id}: {e}")
-                continue
-
-    # Return summary
-    summary = {
-        "processed_frames": processed_frames,
-        "total_frames": len(json_files),
-        "total_cleaned_detections": total_cleaned,
-        "total_discarded_detections": total_discarded,
-        "avg_cleaned_per_frame": total_cleaned / max(processed_frames, 1),
-        "discard_rate": total_discarded / max(total_cleaned + total_discarded, 1),
-        "num_workers": num_workers
-    }
-
-    logger.info(f"Phase 2 complete: {summary}")
-    return summary
+        logger.info(f"Phase 2 complete: {summary}")
+        return summary

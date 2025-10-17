@@ -7,6 +7,7 @@ import os
 from typing import List, Dict, Any, Tuple, Set, Optional
 import logging
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from shapely.geometry import Polygon, Point
 
 from config import (
@@ -21,8 +22,9 @@ from schemas import (
 from utils import (
     points_inside_or_near_polygon, warp_polygon_by_homography,
     warp_polygon_by_affine, compute_polygon_iou, bbox_of_polygon,
-    draw_polygon_overlay
+    draw_polygon_overlay, should_save_debug_outputs
 )
+from resource_monitor import PhaseResourceTracker
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +294,60 @@ class CrackTracker:
 
         return len(intersection)
 
+    def _predict_polygon_with_dense_flow(
+        self,
+        polygon: List[Tuple[float, float]],
+        image_shape: Tuple[int, int],
+        dense_flow_data: Optional[Dict]
+    ) -> Optional[List[Tuple[int, int]]]:
+        """
+        Predict polygon position in the next frame using dense flow mapping.
+
+        Args:
+            polygon: Polygon coordinates in the current frame
+            image_shape: (height, width) of the image
+            dense_flow_data: Dense flow information for the frame pair
+
+        Returns:
+            List of (x, y) coordinates for the predicted polygon or ``None`` if unavailable
+        """
+        if dense_flow_data is None:
+            return None
+
+        pixels = self.extract_polygon_pixels(polygon, image_shape)
+        if not pixels:
+            return None
+
+        mapped_pixels = self.map_pixels_via_dense_flow(pixels, dense_flow_data)
+        if not mapped_pixels:
+            return None
+
+        height, width = image_shape
+        mask = np.zeros((height, width), dtype=np.uint8)
+        for x, y in mapped_pixels:
+            if 0 <= x < width and 0 <= y < height:
+                mask[y, x] = 255
+
+        if not np.any(mask):
+            return None
+
+        kernel = np.ones((3, 3), np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None
+
+        contour = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(contour) < 1.0:
+            return None
+
+        epsilon = max(1.0, 0.01 * cv2.arcLength(contour, True))
+        approx = cv2.approxPolyDP(contour, epsilon, True)
+        predicted_polygon = [(int(pt[0][0]), int(pt[0][1])) for pt in approx]
+
+        return predicted_polygon if predicted_polygon else None
+
     def initialize_from_frame(self, frame_id: int, polygons: List[Dict]):
         """
         Initialize tracks from the first frame.
@@ -363,6 +419,74 @@ class CrackTracker:
 
         # Convert back to list of tuples
         return [(float(p[0][0]), float(p[0][1])) for p in mapped_points]
+
+    def _build_associations_for_polygon(
+        self,
+        frame_A_id: int,
+        poly_A: Dict,
+        polygons_B: List[Dict],
+        polygon_B_pixels: Dict[str, Set[Tuple[int, int]]],
+        image_shape: Tuple[int, int],
+        dense_flow_data: Optional[Dict]
+    ) -> List[Tuple[int, str, float, float, float, int, int, int]]:
+        """Compute association candidates for a single polygon in frame A."""
+        associations: List[Tuple[int, str, float, float, float, int, int, int]] = []
+
+        crack_id = self.crack_owner.get((frame_A_id, poly_A['id']))
+        if crack_id is None:
+            return associations
+
+        class_A = poly_A.get('class') or poly_A.get('class_name') or 'unknown'
+        track_cls = self.track_class.get(crack_id, class_A)
+        if track_cls != class_A:
+            return associations
+
+        pixels_A = self.extract_polygon_pixels(poly_A['polygon'], image_shape)
+        if not pixels_A:
+            return associations
+
+        if dense_flow_data:
+            mapped_pixels_A = self.map_pixels_via_dense_flow(pixels_A, dense_flow_data)
+        else:
+            mapped_pixels_A = pixels_A
+
+        if not mapped_pixels_A:
+            return associations
+
+        for poly_B in polygons_B:
+            class_B = poly_B.get('class') or poly_B.get('class_name') or 'unknown'
+            if class_A != class_B:
+                continue
+
+            pixels_B = polygon_B_pixels.get(poly_B['id'])
+            if not pixels_B:
+                continue
+
+            percentage_of_A, percentage_of_frame = self.compute_pixel_overlap(
+                mapped_pixels_A, pixels_B, image_shape
+            )
+
+            if percentage_of_A > 0 or percentage_of_frame > 0:
+                overlap_pixels = mapped_pixels_A.intersection(pixels_B)
+                overlap_count = len(overlap_pixels)
+                source_pixel_count = len(mapped_pixels_A)
+                target_pixel_count = len(pixels_B)
+                score = percentage_of_A + percentage_of_frame * 1000
+
+                associations.append(
+                    (
+                        crack_id,
+                        poly_B['id'],
+                        score,
+                        percentage_of_A,
+                        percentage_of_frame,
+                        overlap_count,
+                        source_pixel_count,
+                        target_pixel_count,
+                    )
+                )
+
+        return associations
 
     def find_keypoints_near_polygon(self, keypoint_pairs: List[Dict],
                                    polygon: List[Tuple[float, float]],
@@ -457,68 +581,67 @@ class CrackTracker:
             pixels_B = self.extract_polygon_pixels(polygon_B_coords, image_shape)
             polygon_B_pixels[poly_B['id']] = pixels_B
 
-        # Build candidate associations based on pixel overlap
-        associations = []
+        associations: List[Tuple[int, str, float, float, float, int, int, int]] = []
 
-        for poly_A in polygons_A:
-            # Get crack ID for this polygon in frame A
-            crack_id = self.crack_owner.get((frame_A_id, poly_A['id']))
-            if crack_id is None:
-                continue
-            # Strict class consistency: ensure polygon A matches track class
-            class_A = poly_A.get('class') or poly_A.get('class_name') or 'unknown'
-            track_cls = self.track_class.get(crack_id, class_A)
-            if track_cls != class_A:
-                continue
-
-            # Extract pixels from polygon A
-            polygon_A_coords = poly_A['polygon']
-            pixels_A = self.extract_polygon_pixels(polygon_A_coords, image_shape)
-
-            if not pixels_A:
-                continue
-
-            # Map pixels from A to B using dense flow if available
-            if dense_flow_data:
-                mapped_pixels_A = self.map_pixels_via_dense_flow(pixels_A, dense_flow_data)
+        if polygons_A:
+            thread_env = os.environ.get("CIVICSCAN_PHASE4_THREADS")
+            if thread_env:
+                try:
+                    requested_threads = int(thread_env)
+                except ValueError:
+                    requested_threads = 0
+                max_workers = max(1, requested_threads)
             else:
-                # Without dense flow, use original pixels (assumes minimal camera movement)
-                mapped_pixels_A = pixels_A
+                cpu_default = os.cpu_count() or 1
+                max_workers = max(1, min(len(polygons_A), cpu_default))
 
-            if not mapped_pixels_A:
-                continue
+            max_workers = min(max_workers, len(polygons_A)) if polygons_A else 1
 
-            # Check overlap with all polygons in frame B
-            for poly_B in polygons_B:
-                # Enforce class equality between A and B
-                class_B = poly_B.get('class') or poly_B.get('class_name') or 'unknown'
-                if class_A != class_B:
-                    continue
-                pixels_B = polygon_B_pixels[poly_B['id']]
-
-                if not pixels_B:
-                    continue
-
-                # Compute pixel overlap
-                percentage_of_A, percentage_of_frame = self.compute_pixel_overlap(
-                    mapped_pixels_A, pixels_B, image_shape
+            if max_workers <= 1:
+                for poly_A in polygons_A:
+                    associations.extend(
+                        self._build_associations_for_polygon(
+                            frame_A_id,
+                            poly_A,
+                            polygons_B,
+                            polygon_B_pixels,
+                            image_shape,
+                            dense_flow_data,
+                        )
+                    )
+            else:
+                logger.debug(
+                    "Using %d threads for pixel overlap matching on frame %d→%d",
+                    max_workers,
+                    frame_A_id,
+                    frame_B_id,
                 )
 
-                # Record ANY pixel overlap (no minimum thresholds)
-                if percentage_of_A > 0 or percentage_of_frame > 0:
-                    # Score based on overlap percentage for ranking
-                    score = percentage_of_A + percentage_of_frame * 1000  # Weight frame percentage higher
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    future_map = {
+                        executor.submit(
+                            self._build_associations_for_polygon,
+                            frame_A_id,
+                            poly_A,
+                            polygons_B,
+                            polygon_B_pixels,
+                            image_shape,
+                            dense_flow_data,
+                        ): poly_A.get('id', 'unknown')
+                        for poly_A in polygons_A
+                    }
 
-                    # Calculate absolute overlap counts for detailed tracking
-                    overlap_pixels = mapped_pixels_A.intersection(pixels_B)
-                    overlap_count = len(overlap_pixels)
-                    source_pixel_count = len(mapped_pixels_A)
-                    target_pixel_count = len(pixels_B)
-
-                    associations.append((
-                        crack_id, poly_B['id'], score, percentage_of_A, percentage_of_frame,
-                        overlap_count, source_pixel_count, target_pixel_count
-                    ))
+                    for future in as_completed(future_map):
+                        poly_id = future_map[future]
+                        try:
+                            associations.extend(future.result())
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Pixel overlap worker failed for frame %d polygon %s: %s",
+                                frame_A_id,
+                                poly_id,
+                                exc,
+                            )
 
         # Sort associations by score (highest first)
         associations.sort(key=lambda x: x[2], reverse=True)
@@ -940,6 +1063,9 @@ class CrackTracker:
             frames_dir: Directory containing frame images
             output_dir: Output directory for overlays
         """
+        if not should_save_debug_outputs():
+            return
+
         # Get all frame IDs across all tracks
         all_frame_ids = set()
         for frame_data in self.tracks.values():
@@ -1045,6 +1171,9 @@ class CrackTracker:
         Returns:
             Relationship diagram image
         """
+        if not should_save_debug_outputs():
+            return np.array([])
+
         if not self.tracks:
             return np.array([])
 
@@ -1149,18 +1278,19 @@ class CrackTracker:
 
         total_frames = len(all_frame_ids)
 
-        # Generate relationship diagram
-        relationship_diagram = self.draw_track_relationships(output_dir)
-        if relationship_diagram.size > 0:
-            relationship_path = os.path.join(summary_dir, "track_relationships.png")
-            cv2.imwrite(relationship_path, relationship_diagram)
+        save_debug = should_save_debug_outputs()
 
-        # Generate track timelines
-        for crack_id in self.tracks.keys():
-            timeline = self.create_track_timeline(crack_id, frames_dir)
-            if timeline.size > 0:
-                timeline_path = os.path.join(summary_dir, f"timeline_crack_{crack_id:06d}.png")
-                cv2.imwrite(timeline_path, timeline)
+        if save_debug:
+            relationship_diagram = self.draw_track_relationships(output_dir)
+            if relationship_diagram.size > 0:
+                relationship_path = os.path.join(summary_dir, "track_relationships.png")
+                cv2.imwrite(relationship_path, relationship_diagram)
+
+            for crack_id in self.tracks.keys():
+                timeline = self.create_track_timeline(crack_id, frames_dir)
+                if timeline.size > 0:
+                    timeline_path = os.path.join(summary_dir, f"timeline_crack_{crack_id:06d}.png")
+                    cv2.imwrite(timeline_path, timeline)
 
         # Create summary statistics
         summary_stats = {
@@ -1365,6 +1495,9 @@ class CrackTracker:
             cleaned_dir: Directory containing cleaned detection data
             dense_flow_dir: Optional directory containing dense flow data
         """
+        if not should_save_debug_outputs():
+            return
+
         # Generate multi-track overlays first
         self.generate_multi_track_overlays(frames_dir, output_dir)
 
@@ -1405,6 +1538,51 @@ class CrackTracker:
                            cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 3)
                 cv2.putText(overlay_image, text, (20, 40),
                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+
+                # Visualize predicted polygon position in the next frame if dense flow is available
+                if dense_flow_dir and i < len(frame_ids) - 1:
+                    next_frame_id = frame_ids[i + 1]
+                    dense_flow_data = self.load_dense_flow_cached(frame_id, next_frame_id, dense_flow_dir)
+                    height, width = image.shape[:2]
+                    predicted_overlay = overlay_image.copy()
+                    predicted_count = 0
+
+                    if dense_flow_data is not None:
+                        for poly_data in polygons_in_frame:
+                            predicted_polygon = self._predict_polygon_with_dense_flow(
+                                poly_data['polygon'],
+                                (height, width),
+                                dense_flow_data,
+                            )
+                            if predicted_polygon:
+                                pts = np.array(predicted_polygon, dtype=np.int32)
+                                if pts.shape[0] >= 3:
+                                    cv2.polylines(
+                                        predicted_overlay,
+                                        [pts],
+                                        isClosed=True,
+                                        color=(0, 0, 255),
+                                        thickness=2,
+                                        lineType=cv2.LINE_AA,
+                                    )
+                                    predicted_count += 1
+
+                    if predicted_count > 0:
+                        label = f"Predicted → frame {next_frame_id:06d}"
+                        cv2.putText(
+                            predicted_overlay,
+                            label,
+                            (20, height - 20),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.8,
+                            (0, 0, 255),
+                            2,
+                        )
+                        prediction_path = os.path.join(
+                            track_dir,
+                            f"frame_{frame_id:06d}_prediction_next_{next_frame_id:06d}.png",
+                        )
+                        cv2.imwrite(prediction_path, predicted_overlay)
 
                 # Save standard overlay
                 overlay_path = os.path.join(track_dir, f"frame_{frame_id:06d}_overlay.png")
@@ -1507,97 +1685,100 @@ def track_cracks_across_frames(frames_dir: str = "video_frames",
     Returns:
         Summary statistics
     """
-    # Get frame IDs from cleaned detections
-    frame_ids = []
-    for filename in os.listdir(cleaned_dir):
-        if filename.startswith("frame_") and filename.endswith(".json"):
-            frame_num_str = filename[6:-5]
-            try:
-                frame_id = int(frame_num_str)
-                frame_ids.append(frame_id)
-            except ValueError:
-                continue
+    with PhaseResourceTracker("phase4", logger) as resource_tracker:
+        # Get frame IDs from cleaned detections
+        frame_ids = []
+        for filename in os.listdir(cleaned_dir):
+            if filename.startswith("frame_") and filename.endswith(".json"):
+                frame_num_str = filename[6:-5]
+                try:
+                    frame_id = int(frame_num_str)
+                    frame_ids.append(frame_id)
+                except ValueError:
+                    continue
 
-    frame_ids.sort()
+        frame_ids.sort()
 
-    if len(frame_ids) < 1:
-        raise ValueError(f"No cleaned detection files found in {cleaned_dir}")
+        if len(frame_ids) < 1:
+            raise ValueError(f"No cleaned detection files found in {cleaned_dir}")
 
-    logger.info(f"Tracking cracks across {len(frame_ids)} frames")
+        logger.info(f"Tracking cracks across {len(frame_ids)} frames")
 
-    # Check dense flow availability
-    use_dense_flow = dense_flow_dir is not None and os.path.exists(dense_flow_dir)
-    if use_dense_flow:
-        logger.info(f"Dense flow data available at: {dense_flow_dir}")
-    else:
-        logger.info("Using sparse keypoint matching only (no dense flow)")
-
-    # Initialize tracker
-    tracker = CrackTracker()
-
-    # Load first frame and initialize tracks
-    first_frame_path = os.path.join(cleaned_dir, f"frame_{frame_ids[0]:06d}.json")
-    first_frame_data = load_json(first_frame_path)
-    first_frame_polygons = first_frame_data['detections']
-
-    image_height = first_frame_data['image_size']['height']
-    image_width = first_frame_data['image_size']['width']
-    image_shape = (image_height, image_width)
-
-    tracker.initialize_from_frame(frame_ids[0], first_frame_polygons)
-
-    # Process consecutive frame pairs
-    total_assignments = 0
-    total_new_tracks = 0
-
-    for i in range(len(frame_ids) - 1):
-        frame_A_id = frame_ids[i]
-        frame_B_id = frame_ids[i + 1]
-
-        # Load cleaned detections for both frames
-        frame_A_path = os.path.join(cleaned_dir, f"frame_{frame_A_id:06d}.json")
-        frame_B_path = os.path.join(cleaned_dir, f"frame_{frame_B_id:06d}.json")
-
-        frame_A_data = load_json(frame_A_path)
-        frame_B_data = load_json(frame_B_path)
-
-        polygons_A = frame_A_data['detections']
-        polygons_B = frame_B_data['detections']
-
-        # Load dense flow data if available (with caching)
-        dense_flow_data = None
+        # Check dense flow availability
+        use_dense_flow = dense_flow_dir is not None and os.path.exists(dense_flow_dir)
         if use_dense_flow:
-            dense_flow_data = tracker.load_dense_flow_cached(frame_A_id, frame_B_id, dense_flow_dir)
+            logger.info(f"Dense flow data available at: {dense_flow_dir}")
+        else:
+            logger.info("Using sparse keypoint matching only (no dense flow)")
 
-        # Match polygons using pixel-based association
-        stats = tracker.match_polygons_via_pixels(
-            frame_A_id, frame_B_id, polygons_A, polygons_B,
-            image_shape, dense_flow_data
-        )
+        # Initialize tracker
+        tracker = CrackTracker()
 
-        total_assignments += stats['assignments']
-        total_new_tracks += stats['new_tracks']
+        # Load first frame and initialize tracks
+        first_frame_path = os.path.join(cleaned_dir, f"frame_{frame_ids[0]:06d}.json")
+        first_frame_data = load_json(first_frame_path)
+        first_frame_polygons = first_frame_data['detections']
 
-        # Periodic memory cleanup to prevent accumulation
-        if (i + 1) % 10 == 0:
-            logger.info(f"Processed {i+1}/{len(frame_ids)-1} frame pairs")
-            tracker.cleanup_old_cache(frame_B_id)
+        image_height = first_frame_data['image_size']['height']
+        image_width = first_frame_data['image_size']['width']
+        image_shape = (image_height, image_width)
 
-    # Export tracks
-    tracker.export_tracks(output_dir)
+        tracker.initialize_from_frame(frame_ids[0], first_frame_polygons)
+        resource_tracker.record()
 
-    # Generate enhanced overlay images with pixel overlap details
-    tracker.generate_track_overlays(frames_dir, output_dir, cleaned_dir, dense_flow_dir)
+        # Process consecutive frame pairs
+        total_assignments = 0
+        total_new_tracks = 0
 
-    # Return summary
-    summary = {
-        "total_frames": len(frame_ids),
-        "processed_pairs": len(frame_ids) - 1,
-        "total_tracks": len(tracker.tracks),
-        "total_assignments": total_assignments,
-        "total_new_tracks": total_new_tracks,
-        "avg_assignments_per_pair": total_assignments / max(len(frame_ids) - 1, 1)
-    }
+        for i in range(len(frame_ids) - 1):
+            frame_A_id = frame_ids[i]
+            frame_B_id = frame_ids[i + 1]
 
-    logger.info(f"Phase 4 complete: {summary}")
-    return summary
+            # Load cleaned detections for both frames
+            frame_A_path = os.path.join(cleaned_dir, f"frame_{frame_A_id:06d}.json")
+            frame_B_path = os.path.join(cleaned_dir, f"frame_{frame_B_id:06d}.json")
+
+            frame_A_data = load_json(frame_A_path)
+            frame_B_data = load_json(frame_B_path)
+
+            polygons_A = frame_A_data['detections']
+            polygons_B = frame_B_data['detections']
+
+            # Load dense flow data if available (with caching)
+            dense_flow_data = None
+            if use_dense_flow:
+                dense_flow_data = tracker.load_dense_flow_cached(frame_A_id, frame_B_id, dense_flow_dir)
+
+            # Match polygons using pixel-based association
+            stats = tracker.match_polygons_via_pixels(
+                frame_A_id, frame_B_id, polygons_A, polygons_B,
+                image_shape, dense_flow_data
+            )
+
+            total_assignments += stats['assignments']
+            total_new_tracks += stats['new_tracks']
+
+            # Periodic memory cleanup to prevent accumulation
+            if (i + 1) % 10 == 0:
+                logger.info(f"Processed {i+1}/{len(frame_ids)-1} frame pairs")
+                tracker.cleanup_old_cache(frame_B_id)
+                resource_tracker.record()
+
+        # Export tracks
+        tracker.export_tracks(output_dir)
+
+        # Generate enhanced overlay images with pixel overlap details
+        tracker.generate_track_overlays(frames_dir, output_dir, cleaned_dir, dense_flow_dir)
+
+        # Return summary
+        summary = {
+            "total_frames": len(frame_ids),
+            "processed_pairs": len(frame_ids) - 1,
+            "total_tracks": len(tracker.tracks),
+            "total_assignments": total_assignments,
+            "total_new_tracks": total_new_tracks,
+            "avg_assignments_per_pair": total_assignments / max(len(frame_ids) - 1, 1)
+        }
+
+        logger.info(f"Phase 4 complete: {summary}")
+        return summary

@@ -11,6 +11,10 @@ import numpy as np
 from typing import Dict, List, Tuple, Set, Optional, Any
 from collections import defaultdict
 import logging
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+import psutil
+from resource_monitor import PhaseResourceTracker
 
 from config import (
     MAX_MERGE_GAP_FRAMES, MIN_OVERLAP_PIXELS_FOR_MERGE,
@@ -29,7 +33,7 @@ from schemas import load_json, save_json, CrackTrack
 from phase4_tracking import CrackTracker
 from phase3_keypoints import find_keypoint_pairs_between_frames
 from phase3_5_dense_flow import DenseOpticalFlowEstimator
-from utils import rasterize_polygon, draw_keypoint_overlay
+from utils import rasterize_polygon, draw_keypoint_overlay, should_save_debug_outputs
 import cv2
 
 logger = logging.getLogger(__name__)
@@ -43,7 +47,7 @@ class TrackMerger:
         self.tracker = CrackTracker()
         self.dense_flow_estimator = DenseOpticalFlowEstimator()
         self.temp_cache = {}  # Cache for generated keypoints/flows during merge session
-        self.enable_visualizations = enable_visualizations
+        self.enable_visualizations = enable_visualizations and should_save_debug_outputs()
         self.viz_dir: Optional[str] = None
         self.dense_flow_dir = dense_flow_dir
         self.merge_statistics = {
@@ -53,6 +57,32 @@ class TrackMerger:
             'tracks_after': 0,
             'merge_history': []
         }
+
+    @staticmethod
+    def _format_bytes(num_bytes: float) -> str:
+        units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+        value = float(num_bytes)
+        for unit in units:
+            if abs(value) < 1024.0:
+                return f"{value:.1f}{unit}"
+            value /= 1024.0
+        return f"{value:.1f}EiB"
+
+    def _log_system_stats(self, label: str) -> None:
+        """Log current CPU and memory usage for debugging high-resource phases."""
+        try:
+            vm = psutil.virtual_memory()
+            cpu_percent = psutil.cpu_percent(interval=None)
+            logger.info(
+                "[Phase5][SYS] %s CPU %.1f%% | RAM %s/%s (%.1f%%)",
+                label,
+                cpu_percent,
+                self._format_bytes(vm.used),
+                self._format_bytes(vm.total),
+                vm.percent,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[Phase5][SYS] Failed to log system stats (%s): %s", label, exc)
 
     # -------------------- Helpers: track/frame utilities --------------------
     def _list_track_frame_ids(self, track_data: Dict) -> List[int]:
@@ -214,7 +244,25 @@ class TrackMerger:
                     flow_arr = arr
                     flow_roi = flow_arr[y0:y1, x0:x1, :].copy()
                     valid_mask = np.any(flow_roi != 0, axis=2)
-                    flow_roi_dense = self.dense_flow_estimator.fill_flow_gaps(flow_roi, valid_mask)
+                    roi_h, roi_w = flow_roi.shape[:2]
+                    valid_count = int(np.count_nonzero(valid_mask))
+                    invalid_count = roi_h * roi_w - valid_count
+                    if logger.isEnabledFor(logging.DEBUG):
+                        roi_pairs = valid_count * max(invalid_count, 0)
+                        logger.debug(
+                            "[Phase5][FLOW][ROI] %06d→%06d roi=%dx%d valid:%d invalid:%d pairs:%d",
+                            hop_src,
+                            hop_dst,
+                            roi_w,
+                            roi_h,
+                            valid_count,
+                            invalid_count,
+                            roi_pairs,
+                        )
+                    if invalid_count > 0 and valid_count > 0:
+                        flow_roi_dense = self.dense_flow_estimator.fill_flow_gaps(flow_roi, valid_mask)
+                    else:
+                        flow_roi_dense = flow_roi
                     flow_arr_dense = flow_arr.copy()
                     flow_arr_dense[y0:y1, x0:x1, :] = flow_roi_dense
                     flow_data = { **flow_data, 'flow_array': flow_arr_dense }
@@ -343,6 +391,9 @@ class TrackMerger:
 
     def visualize_track_projection(self, track_info: Dict[str, Any], frames_dir: str, out_dir: str,
                                    label_color: Tuple[int, int, int]) -> None:
+        if not self.enable_visualizations:
+            return
+
         try:
             os.makedirs(out_dir, exist_ok=True)
             ref = track_info['ref_frame']
@@ -368,6 +419,9 @@ class TrackMerger:
     def visualize_combined_projection(self, ref: int, frames_dir: str, out_dir: str,
                                       A_pixels: Set[Tuple[int, int]], B_pixels: Set[Tuple[int, int]],
                                       A_id: int, B_id: int) -> None:
+        if not self.enable_visualizations:
+            return
+
         try:
             os.makedirs(out_dir, exist_ok=True)
             frame_path = os.path.join(frames_dir, f"frame_{ref:06d}.png")
@@ -389,6 +443,9 @@ class TrackMerger:
 
     def visualize_track_projection_by_frame(self, track_info: Dict[str, Any], frames_dir: str, out_dir: str) -> None:
         """Create overlay where each contributing frame's projected pixels are a distinct color."""
+        if not self.enable_visualizations:
+            return
+
         try:
             os.makedirs(out_dir, exist_ok=True)
             ref = track_info['ref_frame']
@@ -1211,7 +1268,25 @@ class TrackMerger:
                         # Restrict to ROI for densification
                         flow_roi = flow_arr[y0:y1, x0:x1, :].copy()
                         valid_mask = np.any(flow_roi != 0, axis=2)
-                        flow_roi_dense = self.dense_flow_estimator.fill_flow_gaps(flow_roi, valid_mask)
+                        roi_h, roi_w = flow_roi.shape[:2]
+                        valid_count = int(np.count_nonzero(valid_mask))
+                        invalid_count = roi_h * roi_w - valid_count
+                        if logger.isEnabledFor(logging.DEBUG):
+                            roi_pairs = valid_count * max(invalid_count, 0)
+                            logger.debug(
+                                "[Phase5][FLOW][ROI] %06d→%06d roi=%dx%d valid:%d invalid:%d pairs:%d",
+                                src_f,
+                                dst_f,
+                                roi_w,
+                                roi_h,
+                                valid_count,
+                                invalid_count,
+                                roi_pairs,
+                            )
+                        if invalid_count > 0 and valid_count > 0:
+                            flow_roi_dense = self.dense_flow_estimator.fill_flow_gaps(flow_roi, valid_mask)
+                        else:
+                            flow_roi_dense = flow_roi
                         flow_arr_dense = flow_arr.copy()
                         flow_arr_dense[y0:y1, x0:x1, :] = flow_roi_dense
                         dense_flow_data = { **dense_flow_data, 'flow_array': flow_arr_dense }
@@ -1953,7 +2028,216 @@ class TrackMerger:
 
         self.merge_statistics['total_merges'] += 1
 
-    def merge_tracks_iteratively(self, tracks_dir: str, frames_dir: str, output_tracks_dir: str = "tracks_post_merge", dense_flow_dir: Optional[str] = None) -> Dict[str, Any]:
+    def _score_and_merge_candidates(
+        self,
+        tracks: Dict[int, Dict],
+        candidates: List[Tuple[int, int, int]],
+        frames_dir: str,
+        tracks_dir: str,
+        viz_dir: Optional[str],
+        pass_number: int,
+        current_gap: int,
+    ) -> int:
+        """Score candidate pairs for a specific gap and execute merges. Returns number of merges."""
+        if not candidates:
+            return 0
+
+        candidate_gap_map = {(c[0], c[1]): c[2] for c in candidates}
+
+        scored_candidates: List[Dict[str, Any]] = []
+
+        logger.info(
+            "[Phase5][ALGO]   Gap %d: evaluating %d candidates",
+            current_gap,
+            len(candidates),
+        )
+
+        def record_analysis(result_track_a_id: int, result_track_b_id: int, analysis_result: Dict[str, Any]) -> None:
+            gap_val = candidate_gap_map.get((result_track_a_id, result_track_b_id))
+            if gap_val is None:
+                gap_val = candidate_gap_map.get((result_track_b_id, result_track_a_id), current_gap)
+
+            logger.debug(
+                "[Phase5][ALGO][PERM] gap=%d overlap:%d ratio:%.4f confidence:%s",
+                gap_val,
+                analysis_result.get("total_overlap_pixels", 0),
+                analysis_result.get("max_overlap_ratio", 0.0),
+                analysis_result.get("confidence"),
+            )
+
+            if analysis_result.get("should_merge"):
+                scored_candidates.append({
+                    'track_a_id': result_track_a_id,
+                    'track_b_id': result_track_b_id,
+                    'gap': gap_val,
+                    'analysis_data': analysis_result
+                })
+
+        worker_env = os.environ.get("CIVICSCAN_PHASE5_WORKERS")
+        if worker_env:
+            try:
+                requested_workers = int(worker_env)
+            except ValueError:
+                requested_workers = 0
+            max_workers = max(1, requested_workers)
+        else:
+            cpu_default = max(1, os.cpu_count() or 1)
+            throttled_workers = max(1, cpu_default - 3)
+            max_workers = min(len(candidates), throttled_workers)
+            logger.info(
+                "[Phase5][ALGO]   Gap %d worker throttle: cpu_count=%d -> max_workers=%d",
+                current_gap,
+                cpu_default,
+                max_workers,
+            )
+
+        if max_workers <= 1:
+            for track_a_id, track_b_id, gap in candidates:
+                logger.debug(f"[Phase5][ALGO]   (gap {gap}) Evaluating candidate {track_a_id}↔{track_b_id}")
+
+                if viz_dir:
+                    self.visualize_merge_candidates(
+                        tracks[track_a_id], tracks[track_b_id], track_a_id, track_b_id,
+                        frames_dir, viz_dir
+                    )
+
+                analysis_result = self.calculate_pixel_overlap_with_permutation_testing(
+                    tracks[track_a_id], tracks[track_b_id],
+                    track_a_id, track_b_id, frames_dir
+                )
+
+                record_analysis(track_a_id, track_b_id, analysis_result)
+        else:
+            logger.info(f"[Phase5][ALGO]   Using {max_workers} workers for gap {current_gap}")
+            tasks = []
+            for track_a_id, track_b_id, gap in candidates:
+                logger.debug(f"[Phase5][ALGO]   (gap {gap}) Evaluating candidate {track_a_id}↔{track_b_id}")
+
+                if viz_dir:
+                    self.visualize_merge_candidates(
+                        tracks[track_a_id], tracks[track_b_id], track_a_id, track_b_id,
+                        frames_dir, viz_dir
+                    )
+
+                tasks.append((
+                    tracks[track_a_id],
+                    tracks[track_b_id],
+                    track_a_id,
+                    track_b_id,
+                    frames_dir,
+                    self.dense_flow_dir,
+                ))
+
+            pending_payloads = {(payload[2], payload[3]): payload for payload in tasks}
+            fallback_due_to_pool = False
+
+            try:
+                with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                    future_map = {
+                        executor.submit(_score_merge_candidate_task, payload): (payload[2], payload[3])
+                        for payload in tasks
+                    }
+
+                    for future in as_completed(future_map):
+                        track_a_id, track_b_id = future_map[future]
+                        try:
+                            result_track_a_id, result_track_b_id, analysis_result = future.result()
+                            record_analysis(result_track_a_id, result_track_b_id, analysis_result)
+                            pending_payloads.pop((result_track_a_id, result_track_b_id), None)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.error(
+                                "[Phase5][ALGO]   Worker failed for candidate %d↔%d: %s",
+                                track_a_id,
+                                track_b_id,
+                                exc,
+                            )
+                            if isinstance(exc, BrokenProcessPool):
+                                fallback_due_to_pool = True
+                                break
+            except BrokenProcessPool as exc:
+                logger.warning("[Phase5][ALGO]   Process pool unusable: %s", exc)
+                fallback_due_to_pool = True
+
+            if fallback_due_to_pool and pending_payloads:
+                logger.warning(
+                    "[Phase5][ALGO]   Falling back to inline scoring for %d remaining candidates",
+                    len(pending_payloads),
+                )
+                for (track_a_id, track_b_id), payload in pending_payloads.items():
+                    try:
+                        _, _, analysis_result = _score_merge_candidate_task(payload)
+                        record_analysis(track_a_id, track_b_id, analysis_result)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error(
+                            "[Phase5][ALGO]   Inline fallback failed for candidate %d↔%d: %s",
+                            track_a_id,
+                            track_b_id,
+                            exc,
+                        )
+
+        if not scored_candidates:
+            logger.info("[Phase5][ALGO]   Gap %d produced no mergeable matches", current_gap)
+            return 0
+
+        scored_candidates.sort(key=lambda c: c['analysis_data'].get('total_overlap_pixels', 0), reverse=True)
+
+        merged_tracks = set()
+        merges_this_gap = 0
+
+        for candidate in scored_candidates:
+            track_a_id = candidate['track_a_id']
+            track_b_id = candidate['track_b_id']
+            analysis_data = candidate['analysis_data']
+
+            if track_a_id in merged_tracks or track_b_id in merged_tracks:
+                continue
+
+            original_track_a = tracks[track_a_id].copy()
+            original_track_b = tracks[track_b_id].copy()
+
+            merge_metadata = {
+                'merge_type': 'gap_based',
+                'merge_confidence': analysis_data['confidence'],
+                'total_overlap_pixels': analysis_data['total_overlap_pixels'],
+                'successful_permutations': analysis_data['successful_permutations'],
+                'total_permutations': analysis_data['total_permutations'],
+                'gap_frames': candidate['gap'],
+                'permutation_details': analysis_data['permutation_results']
+            }
+
+            log_msg = (f"✓ MERGED tracks {track_a_id}←{track_b_id} (gap {candidate['gap']}) "
+                       f"overlap: {analysis_data['total_overlap_pixels']} pixels, "
+                       f"confidence: {analysis_data['confidence']}, "
+                       f"permutations: {analysis_data['successful_permutations']}/{analysis_data['total_permutations']}")
+
+            self.execute_merge(tracks, track_a_id, track_b_id, tracks_dir)
+
+            if viz_dir:
+                self.visualize_before_after_merge(
+                    original_track_a, original_track_b, tracks[track_a_id],
+                    track_a_id, track_b_id, frames_dir, viz_dir
+                )
+
+            merged_tracks.add(track_a_id)
+            merged_tracks.add(track_b_id)
+            merges_this_gap += 1
+
+            logger.info(log_msg)
+
+            if MERGE_PROVENANCE_LOGGING and self.merge_statistics['merge_history']:
+                class_a = self.get_track_class_label(original_track_a)
+                class_b = self.get_track_class_label(original_track_b)
+                merge_metadata.update({'class_a': class_a, 'class_b': class_b})
+                self.merge_statistics['merge_history'][-1].update(merge_metadata)
+
+        if merges_this_gap == 0:
+            logger.info(f"[Phase5][ALGO]   Gap {current_gap} produced no merges after scoring")
+        else:
+            logger.info(f"[Phase5] Gap {current_gap}: executed {merges_this_gap} merges")
+
+        return merges_this_gap
+
+    def merge_tracks_iteratively(self, tracks_dir: str, frames_dir: str, output_tracks_dir: str = "tracks_post_merge", dense_flow_dir: Optional[str] = None, resource_tracker: Optional["PhaseResourceTracker"] = None) -> Dict[str, Any]:
         """
         Execute iterative track merging until convergence.
 
@@ -1967,9 +2251,13 @@ class TrackMerger:
         """
         if not ENABLE_TRACK_MERGING:
             logger.info("Track merging disabled in configuration")
+            if resource_tracker:
+                resource_tracker.record()
             return {"merging_disabled": True}
 
         logger.info(f"[Phase5] Starting iterative track merging (source: {tracks_dir}, output: {output_tracks_dir})")
+        if resource_tracker:
+            resource_tracker.record()
         # Remember dense flow directory for optional precomputed usage
         if dense_flow_dir:
             self.dense_flow_dir = dense_flow_dir
@@ -1998,6 +2286,8 @@ class TrackMerger:
 
         if len(tracks) < 2:
             logger.info("[Phase5][ALGO] Less than 2 tracks found, no merging needed")
+            if resource_tracker:
+                resource_tracker.record()
             return self.merge_statistics
 
         # Log initial track summary
@@ -2014,6 +2304,9 @@ class TrackMerger:
             self.merge_statistics['total_passes'] = pass_number
 
             logger.info(f"[Phase5] Merge pass {pass_number}: {len(tracks)} tracks")
+            self._log_system_stats(f"Pass {pass_number} start")
+            if resource_tracker:
+                resource_tracker.record()
 
             # Find merge candidates
             candidates = self.find_merge_candidates(tracks)
@@ -2021,103 +2314,41 @@ class TrackMerger:
                 logger.info(f"[Phase5][ALGO] No merge candidates found in pass {pass_number}")
                 break
 
-            # Score GAP candidates using permutation testing
-            scored_candidates = []
-            logger.info(f"[Phase5][ALGO]   Analyzing {len(candidates)} GAP candidates")
+            gap_buckets: Dict[int, List[Tuple[int, int, int]]] = defaultdict(list)
+            for candidate in candidates:
+                gap_buckets[candidate[2]].append(candidate)
 
-            for track_a_id, track_b_id, gap in candidates:
-                logger.debug(f"[Phase5][ALGO]   Evaluating GAP candidate: tracks {track_a_id}↔{track_b_id}")
+            gaps_in_order = sorted(gap_buckets.keys())
+            merged_in_pass = False
+            processed_gap = None
 
-                # Create visualization for candidate
-                if viz_dir:
-                    self.visualize_merge_candidates(
-                        tracks[track_a_id], tracks[track_b_id], track_a_id, track_b_id,
-                        frames_dir, viz_dir
-                    )
+            self._log_system_stats(f"Pass {pass_number} pre-scan")
 
-                # Use permutation testing for gap-based candidates
-                analysis_result = self.calculate_pixel_overlap_with_permutation_testing(
-                    tracks[track_a_id], tracks[track_b_id],
-                    track_a_id, track_b_id, frames_dir
+            for gap_value in gaps_in_order:
+                processed_gap = gap_value
+                merges_this_gap = self._score_and_merge_candidates(
+                    tracks,
+                    gap_buckets[gap_value],
+                    frames_dir,
+                    output_tracks_dir,
+                    viz_dir,
+                    pass_number,
+                    gap_value,
                 )
 
-                logger.debug(f"[Phase5][ALGO]     Gap analysis: {analysis_result['total_overlap_pixels']} pixels, "
-                               f"confidence: {analysis_result['confidence']}")
+                if merges_this_gap > 0:
+                    merged_in_pass = True
+                    if resource_tracker:
+                        resource_tracker.record()
+                    break
 
-                if analysis_result['should_merge']:
-                    scored_candidates.append({
-                        'track_a_id': track_a_id,
-                        'track_b_id': track_b_id,
-                        'gap': gap,
-                        'analysis_data': analysis_result
-                    })
+            self._log_system_stats(f"Pass {pass_number} post-scan")
 
-            if not scored_candidates:
-                logger.info(f"[Phase5][ALGO] No candidates meet overlap threshold in pass {pass_number}")
-                break
-
-            # Sort by total overlap pixels
-            scored_candidates.sort(key=lambda c: c['analysis_data'].get('total_overlap_pixels', 0), reverse=True)
-
-            # Execute non-conflicting merges
-            merged_tracks = set()
-            merges_this_pass = 0
-
-            for candidate in scored_candidates:
-                track_a_id = candidate['track_a_id']
-                track_b_id = candidate['track_b_id']
-                analysis_data = candidate['analysis_data']
-
-                if track_a_id not in merged_tracks and track_b_id not in merged_tracks:
-                    # Store original track data for before/after visualization
-                    original_track_a = tracks[track_a_id].copy()
-                    original_track_b = tracks[track_b_id].copy()
-
-                    # Store merge metadata for provenance
-                    merge_metadata = {
-                        'merge_type': 'gap_based',
-                        'merge_confidence': analysis_data['confidence'],
-                        'total_overlap_pixels': analysis_data['total_overlap_pixels'],
-                        'successful_permutations': analysis_data['successful_permutations'],
-                        'total_permutations': analysis_data['total_permutations'],
-                        'gap_frames': candidate['gap'],
-                        'permutation_details': analysis_data['permutation_results']
-                    }
-                    log_msg = (f"✓ MERGED tracks {track_a_id}←{track_b_id} (GAP) "
-                              f"overlap: {analysis_data['total_overlap_pixels']} pixels, "
-                              f"gap: {candidate['gap']} frames, "
-                              f"confidence: {analysis_data['confidence']}, "
-                              f"permutations: {analysis_data['successful_permutations']}/{analysis_data['total_permutations']}")
-
-                    # Execute the merge
-                    self.execute_merge(tracks, track_a_id, track_b_id, output_tracks_dir)
-
-                    # Create before/after visualization
-                    if viz_dir:
-                        self.visualize_before_after_merge(
-                            original_track_a, original_track_b, tracks[track_a_id],
-                            track_a_id, track_b_id, frames_dir, viz_dir
-                        )
-
-                    merged_tracks.add(track_a_id)
-                    merged_tracks.add(track_b_id)
-                    merges_this_pass += 1
-
-                    logger.info(log_msg)
-
-                    # Store detailed merge information
-                    if MERGE_PROVENANCE_LOGGING:
-                        # Attach class labels for auditing
-                        class_a = self.get_track_class_label(original_track_a)
-                        class_b = self.get_track_class_label(original_track_b)
-                        merge_metadata.update({'class_a': class_a, 'class_b': class_b})
-                        self.merge_statistics['merge_history'][-1].update(merge_metadata)
-
-            if merges_this_pass == 0:
+            if not merged_in_pass:
                 logger.info(f"[Phase5][ALGO] No merges executed in pass {pass_number}")
                 break
 
-            logger.info(f"[Phase5] Pass {pass_number}: executed {merges_this_pass} merges")
+            logger.info(f"[Phase5] Pass {pass_number}: merges executed for gap {processed_gap}")
 
         # After gap-based merging, run second pass projection-based merging
         try:
@@ -2138,6 +2369,8 @@ class TrackMerger:
         self.temp_cache.clear()
         logger.debug(f"[Phase5][CACHE] Cleared temporary cache ({cache_size} entries)")
 
+        if resource_tracker:
+            resource_tracker.record()
         return self.merge_statistics
 
     def _log_final_merge_summary(self, tracks: Dict[int, Dict], viz_dir: Optional[str]) -> None:
@@ -2226,6 +2459,22 @@ class TrackMerger:
         logger.info(f"[Phase5] ============================================")
 
 
+def _score_merge_candidate_task(payload: Tuple[Dict, Dict, int, int, str, Optional[str]]) -> Tuple[int, int, Dict[str, Any]]:
+    """Process-pool helper to evaluate a single merge candidate."""
+    track_a, track_b, track_a_id, track_b_id, frames_dir, dense_flow_dir = payload
+
+    merger = TrackMerger(enable_visualizations=False, dense_flow_dir=dense_flow_dir)
+    analysis_result = merger.calculate_pixel_overlap_with_permutation_testing(
+        track_a,
+        track_b,
+        track_a_id,
+        track_b_id,
+        frames_dir,
+    )
+
+    return track_a_id, track_b_id, analysis_result
+
+
 def merge_fragmented_tracks(tracks_dir: str = "tracks",
                            frames_dir: str = "video_frames",
                            dense_flow_dir: str = None,
@@ -2241,5 +2490,7 @@ def merge_fragmented_tracks(tracks_dir: str = "tracks",
     Returns:
         Dictionary with merge statistics
     """
-    merger = TrackMerger(dense_flow_dir=dense_flow_dir)
-    return merger.merge_tracks_iteratively(tracks_dir, frames_dir, output_tracks_dir, dense_flow_dir=dense_flow_dir)
+    with PhaseResourceTracker("phase5", logger) as tracker:
+        merger = TrackMerger(dense_flow_dir=dense_flow_dir)
+        result = merger.merge_tracks_iteratively(tracks_dir, frames_dir, output_tracks_dir, dense_flow_dir=dense_flow_dir, resource_tracker=tracker)
+        return result

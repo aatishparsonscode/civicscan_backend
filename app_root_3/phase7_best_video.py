@@ -14,10 +14,13 @@ import glob
 import cv2
 import numpy as np
 import json
+import logging
 from typing import Dict, Any, List, Tuple
 
+from resource_monitor import PhaseResourceTracker
 from config import PHASE7_SLOWDOWN_FACTOR, PHASE7_OUTPUT_NAME
 
+logger = logging.getLogger(__name__)
 
 def _find_input_video_file(cwd: str = ".") -> str:
     for ext in ("mp4", "mov", "avi", "webm", "mkv"):
@@ -179,61 +182,67 @@ def make_best_frames_video(
     slowdown_factor: int = None,
     output_name: str = None,
 ) -> Dict[str, Any]:
-    os.makedirs(output_dir, exist_ok=True)
+    with PhaseResourceTracker("phase7", logger) as tracker:
+        os.makedirs(output_dir, exist_ok=True)
 
-    if slowdown_factor is None:
-        slowdown_factor = PHASE7_SLOWDOWN_FACTOR
-    if output_name is None:
-        output_name = PHASE7_OUTPUT_NAME
+        if slowdown_factor is None:
+            slowdown_factor = PHASE7_SLOWDOWN_FACTOR
+        if output_name is None:
+            output_name = PHASE7_OUTPUT_NAME
 
-    # Load overlays per frame from Phase 6
-    frame_overlays = _load_best_overlays(phase6_dir)
+        # Load overlays per frame from Phase 6
+        frame_overlays = _load_best_overlays(phase6_dir)
+        tracker.record()
 
-    # List all frames in order
-    frame_files = sorted(glob.glob(os.path.join(frames_dir, "frame_*.png")))
-    if not frame_files:
-        return {"written": 0, "video_path": os.path.join(output_dir, output_name), "message": "No frames in video_frames"}
+        # List all frames in order
+        frame_files = sorted(glob.glob(os.path.join(frames_dir, "frame_*.png")))
+        if not frame_files:
+            return {"written": 0, "video_path": os.path.join(output_dir, output_name), "message": "No frames in video_frames"}
 
-    # Determine size
-    first_img = cv2.imread(frame_files[0])
-    if first_img is None:
-        return {"written": 0, "video_path": os.path.join(output_dir, output_name), "message": "Failed to load first image"}
-    height, width = first_img.shape[:2]
+        # Determine size
+        first_img = cv2.imread(frame_files[0])
+        if first_img is None:
+            return {"written": 0, "video_path": os.path.join(output_dir, output_name), "message": "Failed to load first image"}
+        height, width = first_img.shape[:2]
 
-    # Determine FPS and writer
-    fps = _read_original_fps()
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    out_path = os.path.join(output_dir, output_name)
-    writer = cv2.VideoWriter(out_path, fourcc, fps, (width, height))
+        # Determine FPS and writer
+        fps = _read_original_fps()
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        out_path = os.path.join(output_dir, output_name)
+        writer = cv2.VideoWriter(out_path, fourcc, fps, (width, height))
 
-    frames_written = 0
-    for img_path in frame_files:
-        # Parse frame id
-        try:
-            basename = os.path.basename(img_path)
-            fid = int(basename.replace("frame_", "").replace(".png", ""))
-        except Exception:
-            fid = -1
+        frames_written = 0
+        for idx, img_path in enumerate(frame_files, 1):
+            # Parse frame id
+            try:
+                basename = os.path.basename(img_path)
+                fid = int(basename.replace("frame_", "").replace(".png", ""))
+            except Exception:
+                fid = -1
 
-        img = cv2.imread(img_path)
-        if img is None:
-            continue
-        if img.shape[1] != width or img.shape[0] != height:
-            img = cv2.resize(img, (width, height))
-        # If this frame has arbitrated overlays, render them; otherwise keep raw frame
-        if fid in frame_overlays and frame_overlays[fid]:
-            img = _overlay_polygons(img, frame_overlays[fid])
-        # Slow motion: repeat image slowdown_factor times
-        for _ in range(max(1, int(slowdown_factor))):
-            writer.write(img)
-            frames_written += 1
+            img = cv2.imread(img_path)
+            if img is None:
+                continue
+            if img.shape[1] != width or img.shape[0] != height:
+                img = cv2.resize(img, (width, height))
+            # If this frame has arbitrated overlays, render them; otherwise keep raw frame
+            if fid in frame_overlays and frame_overlays[fid]:
+                img = _overlay_polygons(img, frame_overlays[fid])
+            # Slow motion: repeat image slowdown_factor times
+            for _ in range(max(1, int(slowdown_factor))):
+                writer.write(img)
+                frames_written += 1
 
-    writer.release()
+            if idx % 100 == 0:
+                tracker.record()
 
-    return {
-        "video_path": out_path,
-        "fps": fps,
-        "frames_written": frames_written,
-        "frames_in_video": len(frame_files),
-        "frames_with_overlays": len(frame_overlays)
-    }
+        writer.release()
+        tracker.record()
+
+        return {
+            "video_path": out_path,
+            "fps": fps,
+            "frames_written": frames_written,
+            "frames_in_video": len(frame_files),
+            "frames_with_overlays": len(frame_overlays)
+        }
